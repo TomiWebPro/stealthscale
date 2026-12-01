@@ -37,11 +37,15 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "[*] sc.exe delete exit=$LASTEXITCODE (may already be gone)"
 }
 
-# Remove Run key (tray autostart)
+# Remove Run keys (tray autostart: legacy value + current tray-controller value,
+# plus the per-machine HKLM value written by the MSI; HKLM needs elevation)
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-Write-Host "[*] Removing autostart key $runKey\StealthScale"
+Write-Host "[*] Removing autostart keys StealthScale / StealthScaleTray"
 try { Remove-ItemProperty -Path $runKey -Name "StealthScale" -Force -ErrorAction SilentlyContinue } catch {}
+try { Remove-ItemProperty -Path $runKey -Name "StealthScaleTray" -Force -ErrorAction SilentlyContinue } catch {}
 & reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v StealthScale /f 2>$null | Out-Null
+& reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v StealthScaleTray /f 2>$null | Out-Null
+& reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v StealthScaleTray /f 2>$null | Out-Null
 
 # Remove binary dir
 Write-Host "[*] Removing $installDir"

@@ -130,11 +130,15 @@ func uninstallWindows(purge bool) error {
 	_ = runCmd("sc.exe", "delete", serviceName)
 	fmt.Printf("[*] service %s removed (if it existed)\n", serviceName)
 
-	// Remove Run key (tray autostart)
+	// Remove Run keys (tray autostart: legacy value + current tray-controller value,
+	// plus the per-machine HKLM value written by the MSI).
 	_ = runCmd("reg", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "StealthScale", "/f")
+	_ = runCmd("reg", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "StealthScaleTray", "/f")
 	// Also try PowerShell for HKCU
 	_ = runCmd("powershell", "-Command", `Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "StealthScale" -ErrorAction SilentlyContinue`)
-	fmt.Println("[*] removed autostart registry key StealthScale (if present)")
+	_ = runCmd("powershell", "-Command", `Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "StealthScaleTray" -ErrorAction SilentlyContinue`)
+	_ = runCmd("reg", "delete", `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "StealthScaleTray", "/f")
+	fmt.Println("[*] removed autostart registry keys (if present)")
 
 	// Remove binary dir
 	if err := os.RemoveAll(installDir); err != nil && !os.IsNotExist(err) {

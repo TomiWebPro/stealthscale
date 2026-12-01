@@ -53,9 +53,13 @@ if (Test-Path $configDst) {
         Copy-Item -Path $ConfigPath -Destination $configDst
     } else {
         Write-Host "[*] No config at $ConfigPath — creating example at $configDst"
-        # Try to find config-example.yaml next to script
+        # Try to find a Windows-flavored config next to the script first,
+        # then the cross-platform example (Linux paths — edit before use).
+        $exampleWin = Join-Path $PSScriptRoot "msi\config.yaml"
         $example = Join-Path $PSScriptRoot "..\..\config-example.yaml"
-        if (Test-Path $example) {
+        if (Test-Path $exampleWin) {
+            Copy-Item -Path $exampleWin -Destination $configDst
+        } elseif (Test-Path $example) {
             Copy-Item -Path $example -Destination $configDst
         } else {
             Write-Host "[!] Edit $configDst with your server_url and noise.private_key_path"

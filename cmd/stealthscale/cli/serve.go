@@ -42,6 +42,14 @@ var serveCmd = &cobra.Command{
 			return fmt.Errorf("initializing: %w", err)
 		}
 
+		// When launched by the Windows Service Control Manager, speak the
+		// service protocol (svc.Run) instead of running as a console app.
+		// Without this SCM hangs at "Starting services" and the install
+		// fails with MSI error 1920. Takes precedence over --tray.
+		if runningAsWindowsService() {
+			return runServeAsWindowsService(app)
+		}
+
 		if serveTray {
 			return runServeWithTray(app)
 		}

@@ -40,6 +40,11 @@ function ensureAPIKey() {
   }
   return false;
 }
+function toLogin() {
+  // No valid session or API key: hand off to the standalone login/setup
+  // page (auth.html works without any credential).
+  if (!location.pathname.endsWith("/auth.html")) location.href = "auth.html";
+}
 async function fetchJSON(path) {
   const headers = {};
   const key = getAPIKey();
@@ -51,10 +56,15 @@ async function fetchJSON(path) {
       const key2 = getAPIKey();
       const h2 = key2 ? { Authorization: "Bearer " + key2 } : {};
       const r2 = await fetch(apiBase() + path, { headers: h2 });
+      if (r2.status === 401) {
+        toLogin();
+        throw new Error("authentication required — redirecting to login");
+      }
       if (!r2.ok) throw new Error(await r2.text());
       return r2.json();
     }
-    throw new Error("401 authentication required — set API key via localStorage stscale_apikey or prompt");
+    toLogin();
+    throw new Error("authentication required — redirecting to login");
   }
   if (!r.ok) throw new Error(await r.text());
   return r.json();
@@ -73,8 +83,34 @@ async function fetchJSONMethod(path, method, body) {
   if (r.status === 401 && ensureAPIKey()) {
     r = await doFetch(getAPIKey());
   }
+  if (r.status === 401) {
+    toLogin();
+    throw new Error("authentication required — redirecting to login");
+  }
   if (!r.ok) throw new Error(await r.text());
   return r.json();
+}
+async function logout() {
+  try {
+    await fetchJSONMethod("/logout", "POST");
+  } catch (e) {
+    // Logged out (or never logged in) either way — land on login.
+  }
+  setAPIKey(null);
+  location.href = "auth.html";
+}
+async function changePassword() {
+  const cur = prompt("Current password:");
+  if (cur === null) return;
+  const next = prompt("New password (min 8 characters):");
+  if (next === null) return;
+  try {
+    await fetchJSONMethod("/account/password", "POST", { currentPassword: cur, newPassword: next });
+    alert("Password changed — please sign in again.");
+    location.href = "auth.html";
+  } catch (e) {
+    alert("Password change failed: " + e.message);
+  }
 }
 async function promptAPIKey() {
   const k = prompt("Enter API key to store in localStorage:");
@@ -485,4 +521,21 @@ setInterval(() => {
 }, 1000);
 const c = document.getElementById("clock");
 if (c) c.textContent = new Date().toLocaleTimeString();
-loadNodes();
+// Boot: fresh servers open the setup wizard; configured servers need a
+// login (session cookie) or API key. fetchJSON redirects to auth.html on
+// 401, so land there directly when setup is pending.
+(async function boot() {
+  try {
+    const r = await fetch(apiBase() + "/setup/status");
+    if (r.ok) {
+      const d = await r.json();
+      if (d.setupRequired) {
+        location.href = "auth.html";
+        return;
+      }
+    }
+  } catch (e) {
+    // Status endpoint unreachable — fall through to the legacy flow.
+  }
+  loadNodes();
+})();

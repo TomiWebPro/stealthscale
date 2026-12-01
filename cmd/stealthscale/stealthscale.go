@@ -5,6 +5,9 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/jagottsicher/termcolor"
@@ -28,6 +31,15 @@ func main() {
 		TimeFormat: time.RFC3339,
 		NoColor:    !colors,
 	})
+
+	// When built/packaged as the Windows tray controller binary (GUI subsystem),
+	// default to the tray controller if no subcommand was provided.
+	if runtime.GOOS == "windows" && len(os.Args) == 1 {
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(os.Args[0]), filepath.Ext(os.Args[0])))
+		if base == "stscale-tray" || base == "stealthscaletray" || base == "stealthscale-tray" {
+			os.Args = append(os.Args, "tray")
+		}
+	}
 
 	cli.Execute()
 }

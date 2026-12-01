@@ -100,6 +100,17 @@ CREATE TABLE oauth_access_tokens(
 );
 CREATE UNIQUE INDEX idx_oauth_access_tokens_prefix ON oauth_access_tokens(prefix);
 
+-- WebUI login identities (Sunshine-style first-run admin account). Only the
+-- bcrypt hash of the password is stored; sessions are stateless HMAC cookies
+-- keyed by that hash, so changing the password logs out all sessions.
+CREATE TABLE web_credentials(
+  id integer PRIMARY KEY AUTOINCREMENT,
+  username text,
+  password_hash blob,
+  created_at datetime
+);
+CREATE UNIQUE INDEX idx_web_credentials_username ON web_credentials(username);
+
 CREATE TABLE nodes(
   id integer PRIMARY KEY AUTOINCREMENT,
   machine_key text,

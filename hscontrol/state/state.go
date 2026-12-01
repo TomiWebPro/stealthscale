@@ -1608,6 +1608,34 @@ func (s *State) DestroyAPIKey(key types.APIKey) error {
 	return s.db.DestroyAPIKey(key)
 }
 
+// HasWebCredentials reports whether any WebUI login identity exists.
+func (s *State) HasWebCredentials() (bool, error) {
+	return s.db.HasWebCredentials()
+}
+
+// CreateWebCredential stores a new WebUI login identity.
+func (s *State) CreateWebCredential(
+	username, password string,
+) (*types.WebCredential, error) {
+	return s.db.CreateWebCredential(username, password)
+}
+
+// GetWebCredential returns the WebUI login identity for a username.
+func (s *State) GetWebCredential(username string) (*types.WebCredential, error) {
+	return s.db.GetWebCredential(username)
+}
+
+// ValidateWebLogin reports whether username/password authenticate.
+func (s *State) ValidateWebLogin(username, password string) (bool, error) {
+	return s.db.ValidateWebLogin(username, password)
+}
+
+// SetWebCredentialPassword replaces the stored password hash for username,
+// logging out all sessions.
+func (s *State) SetWebCredentialPassword(username, password string) error {
+	return s.db.SetWebCredentialPassword(username, password)
+}
+
 // CreatePreAuthKey generates a new pre-authentication key for a user.
 // The userID parameter is now optional (can be nil) for system-created tagged keys.
 func (s *State) CreatePreAuthKey(userID *types.UserID, reusable bool, ephemeral bool, expiration *time.Time, aclTags []string) (*types.PreAuthKeyNew, error) {

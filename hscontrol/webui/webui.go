@@ -82,6 +82,16 @@ type (
 		ExpireAPIKey(key *types.APIKey) error
 		DestroyAPIKey(key types.APIKey) error
 	}
+	// webCredentialStore is the WebUI login-identity surface (Sunshine-style
+	// username + password with session cookies), implemented by *state.State.
+	// Asserted at runtime like apiKeyWriter so test stubs keep compiling.
+	webCredentialStore interface {
+		HasWebCredentials() (bool, error)
+		CreateWebCredential(username, password string) (*types.WebCredential, error)
+		GetWebCredential(username string) (*types.WebCredential, error)
+		ValidateWebLogin(username, password string) (bool, error)
+		SetWebCredentialPassword(username, password string) error
+	}
 	authCacheReader interface {
 		GetAuthCacheEntry(id types.AuthID) (*types.AuthRequest, bool)
 	}
@@ -158,34 +168,45 @@ func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
 			}
 		} else if apiKey != "" {
 			token = strings.TrimSpace(apiKey)
-		} else {
-			return false
 		}
-		if token == "" {
-			return false
-		}
-		// Try ValidateAPIKey if state implements it
-		if vs, ok := any(st).(interface{ ValidateAPIKey(string) (bool, error) }); ok {
-			if ok, _ := vs.ValidateAPIKey(token); ok {
-				return true
+		if token != "" {
+			// Try ValidateAPIKey if state implements it
+			if vs, ok := any(st).(interface{ ValidateAPIKey(string) (bool, error) }); ok {
+				if ok, _ := vs.ValidateAPIKey(token); ok {
+					return true
+				}
+			}
+			// Try OAuth access token
+			if vs, ok := any(st).(interface{ AuthenticateAccessToken(string) (any, error) }); ok {
+				if _, err := vs.AuthenticateAccessToken(token); err == nil {
+					return true
+				}
+			}
+			// Fallback for tests/stub state without validation — accept any
+			// non-empty token (preserves existing webui_test that uses stub).
+			// In production state always implements ValidateAPIKey, so this
+			// fallback is not hit.
+			if _, ok := any(st).(interface {
+				ListNodes(nodeIDs ...types.NodeID) views.Slice[types.NodeView]
+			}); ok {
+				// If state is the stub used in tests (no ValidateAPIKey), treat presence as valid
+				// to keep tests green; production will have ValidateAPIKey.
+				if vs, hasValidate := any(st).(interface{ ValidateAPIKey(string) (bool, error) }); !hasValidate || vs == nil {
+					return true
+				}
 			}
 		}
-		// Try OAuth access token
-		if vs, ok := any(st).(interface{ AuthenticateAccessToken(string) (any, error) }); ok {
-			if _, err := vs.AuthenticateAccessToken(token); err == nil {
+		// WebUI login session (Sunshine-style username + password). Valid
+		// sessions authenticate exactly like a Bearer API key.
+		if ws, ok := any(st).(webCredentialStore); ok {
+			if _, valid := validWebSession(r, func(username string) ([]byte, bool) {
+				cred, err := ws.GetWebCredential(username)
+				if err != nil || cred == nil {
+					return nil, false
+				}
+				return cred.PasswordHash, true
+			}); valid {
 				return true
-			}
-		}
-		// Fallback for tests/stub state without validation — accept any non-empty
-		// token (preserves existing webui_test that uses stub). In production
-		// state always implements ValidateAPIKey, so this fallback is not hit.
-		if _, ok := any(st).(interface {
-			ListNodes(nodeIDs ...types.NodeID) views.Slice[types.NodeView]
-		}); ok {
-			// If state is the stub used in tests (no ValidateAPIKey), treat presence as valid
-			// to keep tests green; production will have ValidateAPIKey.
-			if vs, hasValidate := any(st).(interface{ ValidateAPIKey(string) (bool, error) }); !hasValidate || vs == nil {
-				return token != ""
 			}
 		}
 		return false
@@ -427,13 +448,46 @@ func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
 		mux.HandleFunc(prefix+"/election", requireAuth(apiElection))
 		// Also support without trailing slash for vless
 		mux.HandleFunc(prefix+"/vless", requireAuth(apiVLESS))
+		// WebUI login surface (Sunshine-style). Setup/login/logout are
+		// public by design: they are the only way to obtain credentials
+		// on a fresh install. Setup refuses once configured; login and
+		// logout reveal nothing. No login rate limiting yet — the default
+		// install only listens on localhost; do not expose an
+		// unauthenticated-setup instance to a hostile network.
+		mux.HandleFunc(prefix+"/setup/status", func(w http.ResponseWriter, r *http.Request) {
+			handleSetupStatus(w, r, st)
+		})
+		mux.HandleFunc(prefix+"/setup", func(w http.ResponseWriter, r *http.Request) {
+			handleSetup(w, r, st)
+		})
+		mux.HandleFunc(prefix+"/login", func(w http.ResponseWriter, r *http.Request) {
+			handleLogin(w, r, st)
+		})
+		mux.HandleFunc(prefix+"/logout", func(w http.ResponseWriter, r *http.Request) {
+			handleLogout(w, r)
+		})
+		mux.HandleFunc(prefix+"/account/password", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+			handleChangePassword(w, r, st)
+		}))
 	}
 
 	// Wrap the whole mux so even static frontend requires auth when hardened.
 	// This prevents anonymous enumeration of the WebUI shell itself.
+	// The login surface stays public: setup/login/logout API paths plus the
+	// standalone auth.html page, and browser navigation to the console root
+	// redirects to auth.html so first-run users land on setup/login instead
+	// of a bare 401.
 	if hardened {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isPublicWebAuthPath(r.URL.Path) {
+				mux.ServeHTTP(w, r)
+				return
+			}
 			if !isValid(r) {
+				if r.Method == http.MethodGet && isWebRootPath(r.URL.Path) {
+					http.Redirect(w, r, webAuthPageURL(r.URL.Path), http.StatusFound)
+					return
+				}
 				http.Error(w, "authentication required (provide valid Authorization: Bearer <api-key> or X-API-Key)", http.StatusUnauthorized)
 				return
 			}
@@ -441,6 +495,224 @@ func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
 		})
 	}
 	return mux
+}
+
+// isPublicWebAuthPath reports paths that never require authentication:
+// the setup/login/logout API and the standalone login page.
+func isPublicWebAuthPath(p string) bool {
+	for _, s := range []string{
+		"/api/setup/status",
+		"/api/setup",
+		"/api/login",
+		"/api/logout",
+		"/auth.html",
+	} {
+		if strings.HasSuffix(p, s) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isWebRootPath reports console entry points a browser navigates to.
+func isWebRootPath(p string) bool {
+	switch p {
+	case "/web", "/web/", "/web/index.html",
+		"/admin", "/admin/", "/admin/index.html":
+		return true
+	}
+
+	return false
+}
+
+// webAuthPageURL returns the standalone login/setup page for a console root.
+func webAuthPageURL(p string) string {
+	if strings.HasSuffix(p, "/index.html") {
+		return strings.TrimSuffix(p, "index.html") + "auth.html"
+	}
+
+	return strings.TrimSuffix(p, "/") + "/auth.html"
+}
+
+// webSetupRequired reports whether the first-run setup wizard is open: the
+// state supports web credentials and none exist yet. A state without the
+// store (test stubs) never requires setup.
+func webSetupRequired(st State) bool {
+	ws, ok := any(st).(webCredentialStore)
+	if !ok {
+		return false
+	}
+
+	has, err := ws.HasWebCredentials()
+	if err != nil {
+		return false
+	}
+
+	return !has
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+
+	return true
+}
+
+func handleSetupStatus(w http.ResponseWriter, r *http.Request, st State) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	writeJSON(w, map[string]any{"setupRequired": webSetupRequired(st)})
+}
+
+func handleSetup(w http.ResponseWriter, r *http.Request, st State) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	ws, ok := any(st).(webCredentialStore)
+	if !ok {
+		http.Error(w, "web credentials unsupported", http.StatusNotImplemented)
+		return
+	}
+
+	if !webSetupRequired(st) {
+		http.Error(w, "setup already completed", http.StatusForbidden)
+		return
+	}
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	cred, err := ws.CreateWebCredential(req.Username, req.Password)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			http.Error(w, "username already taken", http.StatusConflict)
+			return
+		}
+
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Log straight in, Sunshine-style: the fresh admin lands in the console.
+	issueWebSessionCookie(w, r, cred)
+	w.WriteHeader(http.StatusCreated)
+	writeJSON(w, map[string]any{"username": cred.Username})
+}
+
+func handleLogin(w http.ResponseWriter, r *http.Request, st State) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	ws, ok := any(st).(webCredentialStore)
+	if !ok {
+		http.Error(w, "web credentials unsupported", http.StatusNotImplemented)
+		return
+	}
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	valid, err := ws.ValidateWebLogin(req.Username, req.Password)
+	if err != nil || !valid {
+		http.Error(w, "invalid username or password", http.StatusUnauthorized)
+		return
+	}
+
+	cred, err := ws.GetWebCredential(req.Username)
+	if err != nil || cred == nil {
+		http.Error(w, "invalid username or password", http.StatusUnauthorized)
+		return
+	}
+
+	issueWebSessionCookie(w, r, cred)
+	writeJSON(w, map[string]any{"username": cred.Username})
+}
+
+func handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	clearWebSessionCookie(w, r)
+	writeJSON(w, map[string]any{"status": "logged out"})
+}
+
+func handleChangePassword(w http.ResponseWriter, r *http.Request, st State) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	ws, ok := any(st).(webCredentialStore)
+	if !ok {
+		http.Error(w, "web credentials unsupported", http.StatusNotImplemented)
+		return
+	}
+
+	// Password change is session-bound: the username comes from the login
+	// session, so API-key callers (which carry no web identity) cannot use
+	// it. Use an API key for programmatic management instead.
+	sess, valid := validWebSession(r, func(username string) ([]byte, bool) {
+		cred, err := ws.GetWebCredential(username)
+		if err != nil || cred == nil {
+			return nil, false
+		}
+		return cred.PasswordHash, true
+	})
+	if !valid {
+		http.Error(w, "password change requires session login", http.StatusForbidden)
+		return
+	}
+
+	var req struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	validLogin, err := ws.ValidateWebLogin(sess.username, req.CurrentPassword)
+	if err != nil || !validLogin {
+		http.Error(w, "current password is incorrect", http.StatusUnauthorized)
+		return
+	}
+
+	if err := ws.SetWebCredentialPassword(sess.username, req.NewPassword); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// The new hash invalidates every session including this one: clear the
+	// cookie so the UI returns to login instead of failing opaquely.
+	clearWebSessionCookie(w, r)
+	writeJSON(w, map[string]any{"status": "password changed, please log in again"})
 }
 
 // Register mounts the WebUI handler onto a chi router at /web and /admin.

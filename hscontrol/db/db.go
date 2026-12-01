@@ -927,6 +927,40 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 				},
 				Rollback: func(db *gorm.DB) error { return nil },
 			},
+			{
+				// WebUI login identities (Sunshine-style first-run admin
+				// account). Passwords are stored only as bcrypt hashes;
+				// sessions are stateless HMAC cookies, so no session table
+				// is needed. No foreign keys: nothing references this table.
+				ID: "202611052359-web-credentials",
+				Migrate: func(tx *gorm.DB) error {
+					if tx.Migrator().HasTable(&types.WebCredential{}) {
+						return nil
+					}
+
+					if tx.Name() != "sqlite" {
+						return tx.AutoMigrate(&types.WebCredential{})
+					}
+
+					err := tx.Exec(`CREATE TABLE web_credentials(
+  id integer PRIMARY KEY AUTOINCREMENT,
+  username text,
+  password_hash blob,
+  created_at datetime
+)`).Error
+					if err != nil {
+						return fmt.Errorf("creating web_credentials table: %w", err)
+					}
+
+					err = tx.Exec(`CREATE UNIQUE INDEX idx_web_credentials_username ON web_credentials(username)`).Error
+					if err != nil {
+						return fmt.Errorf("creating web_credentials index: %w", err)
+					}
+
+					return nil
+				},
+				Rollback: func(db *gorm.DB) error { return nil },
+			},
 		},
 	)
 
@@ -940,6 +974,7 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 			&types.Policy{},
 			&types.OAuthClient{},
 			&types.OAuthAccessToken{},
+			&types.WebCredential{},
 		)
 		if err != nil {
 			return err
@@ -957,6 +992,7 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 			`DROP INDEX IF EXISTS "idx_pre_auth_keys_prefix"`,
 			`DROP INDEX IF EXISTS "idx_oauth_clients_client_id"`,
 			`DROP INDEX IF EXISTS "idx_oauth_access_tokens_prefix"`,
+			`DROP INDEX IF EXISTS "idx_web_credentials_username"`,
 		}
 
 		for _, dropSQL := range dropIndexes {
@@ -977,6 +1013,7 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 			`CREATE UNIQUE INDEX idx_pre_auth_keys_prefix ON pre_auth_keys(prefix) WHERE prefix IS NOT NULL AND prefix != ''`,
 			`CREATE UNIQUE INDEX idx_oauth_clients_client_id ON oauth_clients(client_id)`,
 			`CREATE UNIQUE INDEX idx_oauth_access_tokens_prefix ON oauth_access_tokens(prefix)`,
+			`CREATE UNIQUE INDEX idx_web_credentials_username ON web_credentials(username)`,
 		}
 
 		for _, indexSQL := range indexes {

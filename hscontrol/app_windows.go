@@ -19,6 +19,17 @@ func (h *StealthScale) ensureUnixSocketIsAbsent() error {
 	return nil
 }
 
+// localPipeSDDL is the security descriptor for the local control pipe.
+//
+// The service runs as LocalSystem, but the CLI and the tray controller run
+// as the logged-in user in their own session. With a nil descriptor the
+// pipe gets a default ACL that only SYSTEM/Administrators can open, so the
+// tray shows "service unavailable" and the CLI times out for normal users.
+// Grant SYSTEM and Administrators full access and Authenticated Users
+// read/write (a duplex pipe needs both directions). Access to the pipe
+// implies local trust — the HTTP API served on it skips auth deliberately.
+const localPipeSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
+
 // listenSocket creates the local control socket listener on Windows.
 // It uses a Windows named pipe via go-winio. The socket path is expected to
 // be a pipe path such as \\.\pipe\stealthscale or the URI form
@@ -35,9 +46,9 @@ func (h *StealthScale) listenSocket(_ context.Context) (net.Listener, error) {
 			pipePath = `\\.\pipe\stealthscale`
 		}
 	}
-	// go-winio's ListenPipe takes the pipe path and optional security descriptor.
-	// Passing nil uses the default descriptor (current user).
-	return winio.ListenPipe(pipePath, nil)
+	return winio.ListenPipe(pipePath, &winio.PipeConfig{
+		SecurityDescriptor: localPipeSDDL,
+	})
 }
 
 // setupSignalNotify registers the signals relevant on Windows.
