@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sign in — StealthScale Admin</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ffffff' stroke='%23e4e3df'/%3E%3Ccircle cx='8' cy='8' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='16' cy='8' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='24' cy='8' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='8' cy='16' r='2.8' fill='%23242321'/%3E%3Ccircle cx='16' cy='16' r='2.8' fill='%23242321'/%3E%3Ccircle cx='24' cy='16' r='2.8' fill='%23242321'/%3E%3Ccircle cx='8' cy='24' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='16' cy='24' r='2.8' fill='%23242321'/%3E%3Ccircle cx='24' cy='24' r='2.8' fill='%23d4d2ce'/%3E%3C/svg%3E"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("stscale_theme");
+          if (t === "dark" || t === "light") {
+            document.documentElement.setAttribute("data-theme", t);
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      :root {
+        --bg: #f7f6f4;
+        --surface: #ffffff;
+        --border: #e4e3df;
+        --border-strong: #d1cfc9;
+        --text: #242321;
+        --text-secondary: #5c5953;
+        --text-muted: #78746d;
+        --accent: #2a67b8;
+        --accent-hover: #1f5399;
+        --accent-soft: #eef4fc;
+        --err: #b83227;
+        --err-soft: #fdeceb;
+        --err-border: #f3c4c0;
+        --dot-on: #242321;
+        --dot-off: #d4d2ce;
+        --shadow: 0 8px 28px rgba(24, 23, 21, 0.06), 0 1px 3px rgba(24, 23, 21, 0.04);
+      }
+      :root[data-theme="dark"] {
+        --bg: #171716;
+        --surface: #20201e;
+        --border: #33332f;
+        --border-strong: #45443f;
+        --text: #f0efec;
+        --text-secondary: #bdbab3;
+        --text-muted: #939089;
+        --accent: #5e9cf0;
+        --accent-hover: #7bb0f5;
+        --accent-soft: rgba(94, 156, 240, 0.14);
+        --err: #f07b72;
+        --err-soft: rgba(240, 123, 114, 0.14);
+        --err-border: rgba(240, 123, 114, 0.32);
+        --dot-on: #f0efec;
+        --dot-off: #4a4945;
+        --shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+      }
+      *, *::before, *::after { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.5 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      .auth-card {
+        width: 100%;
+        max-width: 392px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 32px 28px;
+        box-shadow: var(--shadow);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 22px;
+      }
+      .brand svg { width: 26px; height: 26px; }
+      .brand .d-on { fill: var(--dot-on); }
+      .brand .d-off { fill: var(--dot-off); }
+      .brand-name { font-size: 17px; font-weight: 650; letter-spacing: -0.02em; }
+      h1 { margin: 0 0 6px; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }
+      .desc { margin: 0 0 22px; color: var(--text-secondary); font-size: 13.5px; }
+      .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+      .label { font-size: 12.5px; font-weight: 550; color: var(--text-secondary); }
+      input {
+        height: 38px;
+        padding: 0 12px;
+        border: 1px solid var(--border-strong);
+        border-radius: 7px;
+        background: var(--surface);
+        color: var(--text);
+        font: inherit;
+        font-size: 14px;
+      }
+      input:focus {
+        outline: none;
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px var(--accent-soft);
+      }
+      .btn {
+        width: 100%;
+        height: 40px;
+        margin-top: 6px;
+        border: none;
+        border-radius: 7px;
+        background: var(--accent);
+        color: #fff;
+        font: inherit;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background-color 0.12s ease;
+      }
+      .btn:hover:not(:disabled) { background: var(--accent-hover); }
+      .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+      .btn-secondary {
+        background: transparent;
+        color: var(--text-secondary);
+        border: 1px solid var(--border-strong);
+        margin-top: 8px;
+      }
+      .btn-secondary:hover:not(:disabled) { background: var(--bg); color: var(--text); }
+      .error {
+        margin-bottom: 14px;
+        padding: 9px 12px;
+        border-radius: 7px;
+        border: 1px solid var(--err-border);
+        background: var(--err-soft);
+        color: var(--err);
+        font-size: 13px;
+        font-weight: 500;
+      }
+      .divider {
+        margin: 20px 0 14px;
+        border-top: 1px solid var(--border);
+      }
+      details summary {
+        font-size: 13px;
+        color: var(--text-secondary);
+        cursor: pointer;
+        user-select: none;
+        font-weight: 500;
+      }
+      details[open] summary { margin-bottom: 12px; color: var(--text); }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <main class="auth-card">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="4" cy="4" r="2.6" class="d-off" />
+          <circle cx="12" cy="4" r="2.6" class="d-off" />
+          <circle cx="20" cy="4" r="2.6" class="d-off" />
+          <circle cx="4" cy="12" r="2.6" class="d-on" />
+          <circle cx="12" cy="12" r="2.6" class="d-on" />
+          <circle cx="20" cy="12" r="2.6" class="d-on" />
+          <circle cx="4" cy="20" r="2.6" class="d-off" />
+          <circle cx="12" cy="20" r="2.6" class="d-on" />
+          <circle cx="20" cy="20" r="2.6" class="d-off" />
+        </svg>
+        <span class="brand-name">StealthScale</span>
+      </div>
+
+      <h1 id="title">Sign in</h1>
+      <p class="desc" id="desc">Enter your administrator credentials to access the control console.</p>
+
+      <div id="errorBox" class="error" hidden></div>
+
+      <form id="authForm">
+        <label class="field">
+          <span class="label">Username</span>
+          <input id="username" name="username" required autocomplete="username" autofocus />
+        </label>
+        <label class="field">
+          <span class="label">Password</span>
+          <input id="password" name="password" type="password" required autocomplete="current-password" />
+        </label>
+        <label class="field" id="confirmWrap" hidden>
+          <span class="label">Confirm password</span>
+          <input id="confirmPassword" type="password" autocomplete="new-password" />
+        </label>
+        <button type="submit" class="btn" id="submitBtn">Sign in</button>
+      </form>
+
+      <div class="divider"></div>
+      <details>
+        <summary>Sign in with an API key instead</summary>
+        <form id="keyForm">
+          <label class="field">
+            <span class="label">API key</span>
+            <input id="apiKeyInput" class="mono" type="password" placeholder="hskey-api-..." autocomplete="off" />
+          </label>
+          <button type="submit" class="btn btn-secondary">Continue with API key</button>
+        </form>
+      </details>
+    </main>
+
+    <script>
+      (function () {
+        var apiBase = location.pathname.startsWith("/admin") ? "/admin/api" : "/web/api";
+        var setupMode = false;
+        var titleEl = document.getElementById("title");
+        var descEl = document.getElementById("desc");
+        var submitBtn = document.getElementById("submitBtn");
+        var confirmWrap = document.getElementById("confirmWrap");
+        var confirmInput = document.getElementById("confirmPassword");
+        var passwordInput = document.getElementById("password");
+        var errorBox = document.getElementById("errorBox");
+
+        function showError(msg) {
+          errorBox.textContent = msg;
+          errorBox.hidden = !msg;
+        }
+
+        fetch(apiBase + "/setup/status")
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            if (d && d.setupRequired) {
+              setupMode = true;
+              titleEl.textContent = "Create admin account";
+              descEl.textContent = "First-run setup: create credentials to protect the StealthScale admin console.";
+              submitBtn.textContent = "Create account";
+              confirmWrap.hidden = false;
+              confirmInput.required = true;
+              passwordInput.autocomplete = "new-password";
+              passwordInput.minLength = 8;
+            }
+          })
+          .catch(function () {});
+
+        document.getElementById("authForm").addEventListener("submit", async function (e) {
+          e.preventDefault();
+          showError("");
+          var username = document.getElementById("username").value.trim();
+          var password = passwordInput.value;
+          if (setupMode && password !== confirmInput.value) {
+            showError("Passwords do not match.");
+            return;
+          }
+          submitBtn.disabled = true;
+          try {
+            var res = await fetch(apiBase + (setupMode ? "/setup" : "/login"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ username: username, password: password }),
+            });
+            if (!res.ok) {
+              showError((await res.text()).trim() || "Authentication failed");
+              return;
+            }
+            location.href = "./";
+          } catch (err) {
+            showError(err.message || "Network error");
+          } finally {
+            submitBtn.disabled = false;
+          }
+        });
+
+        document.getElementById("keyForm").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var key = document.getElementById("apiKeyInput").value.trim();
+          if (!key) {
+            showError("Enter an API key.");
+            return;
+          }
+          try { localStorage.setItem("stscale_apikey", key); } catch (err) {}
+          location.href = "./";
+        });
+      })();
+    </script>
+  </body>
+</html>

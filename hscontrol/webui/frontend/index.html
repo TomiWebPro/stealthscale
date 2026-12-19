@@ -3,198 +3,759 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Control Console</title>
+    <title>StealthScale Admin</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ffffff' stroke='%23e4e3df'/%3E%3Ccircle cx='8' cy='8' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='16' cy='8' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='24' cy='8' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='8' cy='16' r='2.8' fill='%23242321'/%3E%3Ccircle cx='16' cy='16' r='2.8' fill='%23242321'/%3E%3Ccircle cx='24' cy='16' r='2.8' fill='%23242321'/%3E%3Ccircle cx='8' cy='24' r='2.8' fill='%23d4d2ce'/%3E%3Ccircle cx='16' cy='24' r='2.8' fill='%23242321'/%3E%3Ccircle cx='24' cy='24' r='2.8' fill='%23d4d2ce'/%3E%3C/svg%3E"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("stscale_theme");
+          if (t === "dark" || t === "light") {
+            document.documentElement.setAttribute("data-theme", t);
+          }
+        } catch (e) {}
+      })();
+    </script>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <header>
-      <div class="logo">CC</div>
-      <h1>Control Console</h1>
-      <span class="sub">Management Plane</span>
-      <span class="live"><span class="dot"></span> live</span>
-      <span
-        id="clock"
-        style="cursor: pointer"
-        title="Click to set API key"
-        onclick="promptAPIKey()"
-        class="mono dim"
-      ></span>
-      <span style="flex: 1"></span>
-      <button onclick="changePassword()" title="Change login password">Password</button>
-      <button onclick="logout()" title="Sign out">Logout</button>
-    </header>
-    <nav class="tabs">
-      <button class="on" data-tab="nodes" onclick="setTab('nodes')">Nodes</button>
-      <button data-tab="users" onclick="setTab('users')">Users</button>
-      <button data-tab="keys" onclick="setTab('keys')">PreAuth Keys</button>
-      <button data-tab="apikeys" onclick="setTab('apikeys')">API Keys</button>
-      <button data-tab="auth" onclick="setTab('auth')">Auth</button>
-      <button data-tab="policy" onclick="setTab('policy')">Policy</button>
-      <button data-tab="derp" onclick="setTab('derp')">DERP</button>
-      <button data-tab="vless" onclick="setTab('vless')">VLESS</button>
-      <button data-tab="election" onclick="setTab('election')">Election</button>
-      <button data-tab="health" onclick="setTab('health')">Health</button>
-    </nav>
-    <main>
-      <section id="tab-nodes" class="view on">
-        <div class="toolbar">
-          <button onclick="loadNodes()">Refresh</button>
-          <span class="dim mono" id="nodes-count"></span>
-        </div>
-        <div class="card">
-          <table>
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Hostname</th>
-                <th>User</th>
-                <th>IPs</th>
-                <th>Tags</th>
-                <th>VLESS</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="nodesBody"></tbody>
-          </table>
-        </div>
-      </section>
-      <section id="tab-users" class="view">
-        <div class="toolbar"><button onclick="loadUsers()">Refresh</button></div>
-        <div class="card">
-          <table>
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Name</th>
-                <th>Email</th>
-                <th>Provider</th>
-              </tr>
-            </thead>
-            <tbody id="usersBody"></tbody>
-          </table>
-        </div>
-      </section>
-      <section id="tab-keys" class="view">
-        <div class="toolbar"><button onclick="loadKeys()">Refresh</button></div>
-        <div class="card">
-          <table>
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Key</th>
-                <th>User</th>
-                <th>Reusable</th>
-                <th>Used</th>
-                <th>Expiry</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="keysBody"></tbody>
-          </table>
-        </div>
-      </section>
-      <section id="tab-apikeys" class="view">
-        <div class="toolbar">
-          <button onclick="loadAPIKeys()">Refresh</button>
-          <button onclick="createAPIKey()">Create API key</button>
-        </div>
-        <div class="card">
-          <table>
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Prefix</th>
-                <th>User</th>
-                <th>Created</th>
-                <th>Expires</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="apiKeysBody"></tbody>
-          </table>
-        </div>
-      </section>
-      <section id="tab-auth" class="view">
-        <div class="toolbar">
-          <input id="authId" placeholder="Auth ID (hskey-authreq-...)" style="max-width: 280px" />
-          <button onclick="authStatus()">Check status</button>
-          <button onclick="authApprove()">Approve</button>
-          <button onclick="authReject()">Reject</button>
-        </div>
-        <div class="card"><pre id="authBody" class="pre">Enter an auth ID to inspect or decide a pending authentication request.</pre></div>
-      </section>
-      <section id="tab-policy" class="view">
-        <div class="toolbar"><button onclick="loadPolicy()">Refresh</button></div>
-        <div class="card"><pre id="policyBody" class="pre"></pre></div>
-        <div class="card" style="margin-top:14px">
-          <div class="toolbar">
-            <button onclick="checkPolicy()">Validate draft</button>
-            <span class="dim">Check a draft policy against live users and nodes without applying it</span>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="topbar-row">
+            <a href="#nodes" class="brand" id="brandLink" aria-label="StealthScale Admin home">
+              <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="4" cy="4" r="2.6" class="d-off" />
+                <circle cx="12" cy="4" r="2.6" class="d-off" />
+                <circle cx="20" cy="4" r="2.6" class="d-off" />
+                <circle cx="4" cy="12" r="2.6" class="d-on" />
+                <circle cx="12" cy="12" r="2.6" class="d-on" />
+                <circle cx="20" cy="12" r="2.6" class="d-on" />
+                <circle cx="4" cy="20" r="2.6" class="d-off" />
+                <circle cx="12" cy="20" r="2.6" class="d-on" />
+                <circle cx="20" cy="20" r="2.6" class="d-off" />
+              </svg>
+              <span class="brand-name">StealthScale</span>
+              <span class="brand-badge">Admin</span>
+            </a>
+
+            <div class="topbar-spacer"></div>
+
+            <div class="topbar-actions">
+              <button
+                type="button"
+                class="status-pill"
+                id="healthPill"
+                title="Open Health diagnostics"
+              >
+                <span class="status-dot" id="healthDot"></span>
+                <span id="healthPillLabel">Connected</span>
+              </button>
+
+              <span class="topbar-clock mono dim" id="clock" title="Local time"></span>
+
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm icon-text-btn"
+                id="apiKeyBtn"
+                title="Configure API key for authentication"
+              >
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="7.5" cy="15.5" r="5.5" />
+                  <path d="m21 2-9.6 9.6" />
+                  <path d="m15.5 7.5 3 3L22 7l-3-3" />
+                </svg>
+                <span class="hide-sm">API Key</span>
+                <span class="key-indicator" id="keyIndicator" hidden></span>
+              </button>
+
+              <button
+                type="button"
+                class="btn btn-ghost btn-icon"
+                id="themeToggle"
+                title="Toggle light/dark theme"
+                aria-label="Toggle theme"
+              >
+                <svg class="icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                </svg>
+                <svg class="icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+              </button>
+
+              <div class="account-menu-wrap">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon"
+                  id="accountMenuBtn"
+                  title="Account"
+                  aria-label="Account menu"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                >
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="8" r="4" />
+                    <path d="M20 21a8 8 0 0 0-16 0" />
+                  </svg>
+                </button>
+                <div class="dropdown-menu" id="accountMenu" role="menu" hidden>
+                  <button type="button" class="dropdown-item" role="menuitem" id="menuPasswordBtn">
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+                      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                    </svg>
+                    Change password
+                  </button>
+                  <button type="button" class="dropdown-item" role="menuitem" id="menuApiKeyBtn">
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="7.5" cy="15.5" r="5.5" />
+                      <path d="m21 2-9.6 9.6" />
+                      <path d="m15.5 7.5 3 3L22 7l-3-3" />
+                    </svg>
+                    Set API key
+                  </button>
+                  <div class="dropdown-divider"></div>
+                  <button type="button" class="dropdown-item dropdown-danger" role="menuitem" id="menuLogoutBtn">
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                      <polyline points="16 17 21 12 16 7" />
+                      <line x1="21" x2="9" y1="12" y2="12" />
+                    </svg>
+                    Sign out
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
-          <textarea id="policyCheckInput" class="pre" rows="10" style="width:100%"></textarea>
-          <pre id="policyCheckResult" class="pre"></pre>
+
+          <nav class="tabs" aria-label="Console sections">
+            <button type="button" class="tab on" data-tab="nodes">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" />
+                <path d="M8 21h8M12 17v4" />
+              </svg>
+              <span>Machines</span>
+              <span class="tab-count" id="tab-count-nodes"></span>
+            </button>
+            <button type="button" class="tab" data-tab="users">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
+              </svg>
+              <span>Users</span>
+              <span class="tab-count" id="tab-count-users"></span>
+            </button>
+            <button type="button" class="tab" data-tab="keys">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4" />
+                <path d="m21 2-9.6 9.6" />
+                <circle cx="7.5" cy="15.5" r="5.5" />
+              </svg>
+              <span>Auth keys</span>
+              <span class="tab-count" id="tab-count-keys"></span>
+            </button>
+            <button type="button" class="tab" data-tab="apikeys">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="16 18 22 12 16 6" />
+                <polyline points="8 6 2 12 8 18" />
+              </svg>
+              <span>API keys</span>
+              <span class="tab-count" id="tab-count-apikeys"></span>
+            </button>
+            <button type="button" class="tab" data-tab="policy">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              </svg>
+              <span>Access controls</span>
+            </button>
+            <button type="button" class="tab" data-tab="derp">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+              </svg>
+              <span>DERP relays</span>
+            </button>
+            <button type="button" class="tab" data-tab="vless">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2 2 7l10 5 10-5-10-5Z" />
+                <path d="m2 17 10 5 10-5M2 12l10 5 10-5" />
+              </svg>
+              <span>VLESS</span>
+            </button>
+            <button type="button" class="tab" data-tab="auth">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 12l2 2 4-4" />
+                <rect x="3" y="11" width="18" height="10" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              <span>Auth sessions</span>
+            </button>
+            <button type="button" class="tab" data-tab="election">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="14" width="7" height="7" rx="1" />
+                <path d="M10 6.5h4M17.5 10v4M6.5 10v7.5H14" />
+              </svg>
+              <span>Election</span>
+            </button>
+            <button type="button" class="tab" data-tab="health">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+              <span>Health</span>
+            </button>
+          </nav>
         </div>
-      </section>
-      <section id="tab-derp" class="view">
-        <div class="toolbar"><button onclick="loadDERP()">Refresh</button></div>
-        <div class="card"><pre id="derpBody" class="pre"></pre></div>
-        <div id="derpStatus" class="pill-row"></div>
-        <div class="card" style="margin-top:14px">
-          <div class="toolbar">
-            <button onclick="applyDERP()">Apply map</button>
-            <span class="dim">Edit the DERP map (JSON) and apply it to the live server — no derp.yaml edit or restart needed. Replaces the whole map.</span>
+      </header>
+
+      <main class="main">
+        <!-- Machines (Nodes) -->
+        <section id="tab-nodes" class="view on">
+          <div class="page-header">
+            <div>
+              <h1>Machines</h1>
+              <p class="page-desc">
+                Manage connected devices, IP addresses, ACL tags, approved routes, and VLESS transport endpoints.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshNodesBtn">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                  <path d="M16 16h5v5" />
+                </svg>
+                Refresh
+              </button>
+            </div>
           </div>
-          <textarea id="derpInput" class="pre" rows="12" style="width:100%"></textarea>
-          <pre id="derpResult" class="pre"></pre>
-        </div>
-      </section>
-      <section id="tab-vless" class="view">
-        <div class="toolbar">
-          <input id="vlessId" placeholder="Node ID (e.g. 1)" style="max-width: 180px" />
-          <button onclick="loadVLESS()">Fetch VLESS URI</button>
-        </div>
-        <div class="card"><pre id="vlessBody" class="pre">Enter a node ID to fetch its VLESS endpoint.</pre></div>
-        <div class="card" style="margin-top:14px">
-          <div class="toolbar">
-            <button onclick="applyVLESS()">Apply endpoint settings</button>
-            <button onclick="clearVLESS()">Clear override</button>
-            <span class="dim">Set the node's VLESS endpoint (address, port, security variant) — validated against the transport rules</span>
+
+          <div class="kpi-grid" id="nodesKpis">
+            <div class="kpi-card">
+              <div class="kpi-label">Total machines</div>
+              <div class="kpi-value" id="kpiTotalNodes">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Tagged</div>
+              <div class="kpi-value" id="kpiTaggedNodes">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">With expiry</div>
+              <div class="kpi-value" id="kpiExpiringNodes">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">VLESS overrides</div>
+              <div class="kpi-value" id="kpiOverrideNodes">—</div>
+            </div>
           </div>
-          <div class="toolbar" style="margin-top:8px">
-            <input id="vlessAddress" placeholder="Address (e.g. 10.0.0.1)" style="max-width:240px" />
-            <input id="vlessPort" placeholder="Port (e.g. 10001)" style="max-width:140px" />
-            <select id="vlessSecurity">
-              <option value="reality_xtls">reality_xtls</option>
-              <option value="xtls">xtls</option>
-              <option value="tls">tls</option>
-              <option value="none">none</option>
-            </select>
+
+          <div class="filter-bar">
+            <div class="search-wrap">
+              <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                type="search"
+                id="nodesSearch"
+                class="input search-input"
+                placeholder="Search by hostname, IP, user, tag, or port..."
+                autocomplete="off"
+              />
+            </div>
+            <span class="dim mono count-label" id="nodes-count"></span>
           </div>
-          <pre id="vlessResult" class="pre"></pre>
+
+          <div class="card">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Machine</th>
+                    <th>Owner</th>
+                    <th>Addresses</th>
+                    <th>Tags</th>
+                    <th>VLESS endpoint</th>
+                    <th>Expiry</th>
+                    <th class="th-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="nodesBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Users -->
+        <section id="tab-users" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Users</h1>
+              <p class="page-desc">
+                Identities that own machines and pre-auth keys on your tailnet.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshUsersBtn">Refresh</button>
+              <button type="button" class="btn btn-primary" id="createUserBtn">Add user</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="search-wrap">
+              <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                type="search"
+                id="usersSearch"
+                class="input search-input"
+                placeholder="Filter users by name, email, or provider..."
+                autocomplete="off"
+              />
+            </div>
+            <span class="dim mono count-label" id="users-count"></span>
+          </div>
+
+          <div class="card">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>ID</th>
+                    <th>Email</th>
+                    <th>Provider</th>
+                  </tr>
+                </thead>
+                <tbody id="usersBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- PreAuth Keys -->
+        <section id="tab-keys" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Auth keys</h1>
+              <p class="page-desc">
+                Pre-authenticated keys for registering machines automatically without interactive login.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshKeysBtn">Refresh</button>
+              <button type="button" class="btn btn-primary" id="createKeyBtn">Generate auth key</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="search-wrap">
+              <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                type="search"
+                id="keysSearch"
+                class="input search-input"
+                placeholder="Filter auth keys by key, prefix, or user..."
+                autocomplete="off"
+              />
+            </div>
+            <span class="dim mono count-label" id="keys-count"></span>
+          </div>
+
+          <div class="card">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Key</th>
+                    <th>ID</th>
+                    <th>Owner</th>
+                    <th>Status</th>
+                    <th>Expiry</th>
+                    <th class="th-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="keysBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- API Keys -->
+        <section id="tab-apikeys" class="view">
+          <div class="page-header">
+            <div>
+              <h1>API keys</h1>
+              <p class="page-desc">
+                Scoped credentials for programmatic control-plane access. Only masked prefixes are stored for display.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshApiKeysBtn">Refresh</button>
+              <button type="button" class="btn btn-primary" id="createApiKeyBtn">Generate API key</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Prefix</th>
+                    <th>ID</th>
+                    <th>Owner</th>
+                    <th>Status</th>
+                    <th>Created</th>
+                    <th>Expires</th>
+                    <th class="th-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="apiKeysBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Access Controls (Policy) -->
+        <section id="tab-policy" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Access controls</h1>
+              <p class="page-desc">
+                Inspect, validate, and apply the tailnet ACL / HuJSON policy against live users and machines.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshPolicyBtn">Refresh</button>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Policy editor</h2>
+                <p class="card-desc">Validate checks against live state without applying. Save &amp; apply runs validate &rarr; persist &rarr; reload (requires DB policy mode).</p>
+              </div>
+              <div class="card-head-actions">
+                <button type="button" class="btn btn-sm" id="formatPolicyBtn">Format JSON</button>
+                <button type="button" class="btn btn-sm" id="checkPolicyBtn">Validate draft</button>
+                <button type="button" class="btn btn-primary btn-sm" id="savePolicyBtn">Save &amp; apply</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <textarea
+                id="policyCheckInput"
+                class="code-editor"
+                rows="14"
+                spellcheck="false"
+                placeholder='{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}'
+              ></textarea>
+              <div id="policyCheckBanner" class="inline-banner" hidden></div>
+              <pre id="policyCheckResult" class="pre" hidden></pre>
+            </div>
+          </div>
+
+          <details class="card section-card collapsible" open>
+            <summary class="card-head summary-head">
+              <div>
+                <h2>Active policy (live)</h2>
+                <p class="card-desc">Currently loaded ACL document on the server.</p>
+              </div>
+              <span class="pill pill-neutral">Read-only</span>
+            </summary>
+            <div class="card-body">
+              <pre id="policyBody" class="pre"></pre>
+            </div>
+          </details>
+        </section>
+
+        <!-- DERP Relays -->
+        <section id="tab-derp" class="view">
+          <div class="page-header">
+            <div>
+              <h1>DERP relays</h1>
+              <p class="page-desc">
+                Monitor relay regions and stealth gating. Apply a custom JSON map at runtime without restarting.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshDerpBtn">Refresh</button>
+            </div>
+          </div>
+
+          <div id="derpStatus" class="pill-row status-banner-row"></div>
+
+          <div id="derpRegionsGrid" class="region-grid"></div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Edit runtime DERP map</h2>
+                <p class="card-desc">Replaces the full relay map at runtime without editing <code>derp.yaml</code>. Takes precedence over periodic auto-updates until restart.</p>
+              </div>
+              <div class="card-head-actions">
+                <button type="button" class="btn btn-sm" id="formatDerpBtn">Format JSON</button>
+                <button type="button" class="btn btn-primary btn-sm" id="applyDerpBtn">Apply map</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <textarea
+                id="derpInput"
+                class="code-editor"
+                rows="12"
+                spellcheck="false"
+              ></textarea>
+              <div id="derpBanner" class="inline-banner" hidden></div>
+              <pre id="derpResult" class="pre" hidden></pre>
+            </div>
+          </div>
+
+          <details class="card section-card collapsible">
+            <summary class="card-head summary-head">
+              <div>
+                <h2>Raw DERP response</h2>
+                <p class="card-desc">Full JSON payload returned by <code>GET /api/derp</code>.</p>
+              </div>
+              <span class="pill pill-neutral">JSON</span>
+            </summary>
+            <div class="card-body">
+              <pre id="derpBody" class="pre"></pre>
+            </div>
+          </details>
+        </section>
+
+        <!-- VLESS -->
+        <section id="tab-vless" class="view">
+          <div class="page-header">
+            <div>
+              <h1>VLESS endpoints</h1>
+              <p class="page-desc">
+                Inspect derived or overridden per-node <code>vless://</code> transport URIs and apply runtime listener overrides.
+              </p>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Lookup node endpoint</h2>
+                <p class="card-desc">Select a machine or enter a numeric node ID.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="inline-form">
+                <select id="vlessNodeSelect" class="input" style="min-width: 220px">
+                  <option value="">Select a machine…</option>
+                </select>
+                <input
+                  id="vlessId"
+                  class="input mono"
+                  placeholder="Node ID (e.g. 1)"
+                  style="max-width: 160px"
+                />
+                <button type="button" class="btn btn-primary" id="fetchVlessBtn">Fetch endpoint</button>
+              </div>
+
+              <div id="vlessSummary" class="vless-summary" hidden></div>
+              <pre id="vlessBody" class="pre" style="margin-top: 14px">Select a machine or enter a node ID to inspect its VLESS endpoint.</pre>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Endpoint override</h2>
+                <p class="card-desc">Validated against transport rules and atomically rebound on the node's listener.</p>
+              </div>
+              <div class="card-head-actions">
+                <button type="button" class="btn btn-sm" id="clearVlessBtn">Clear override</button>
+                <button type="button" class="btn btn-primary btn-sm" id="applyVlessBtn">Apply override</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-grid-3">
+                <label class="field">
+                  <span class="field-label">Address</span>
+                  <input id="vlessAddress" class="input mono" placeholder="e.g. 0.0.0.0 or 10.0.0.1" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Port (1–65535)</span>
+                  <input id="vlessPort" class="input mono" type="number" min="1" max="65535" placeholder="e.g. 10001" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Security variant</span>
+                  <select id="vlessSecurity" class="input">
+                    <option value="reality_xtls">reality_xtls (recommended)</option>
+                    <option value="xtls">xtls</option>
+                    <option value="tls">tls</option>
+                    <option value="none">none</option>
+                  </select>
+                </label>
+              </div>
+              <div id="vlessBanner" class="inline-banner" hidden></div>
+              <pre id="vlessResult" class="pre" hidden></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- Auth Sessions -->
+        <section id="tab-auth" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Auth sessions</h1>
+              <p class="page-desc">
+                Inspect pending authentication requests by ID. Approve or reject applies to SSH-check sessions; registration sessions finish via the node's auth URL.
+              </p>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Check pending session</h2>
+                <p class="card-desc">Paste an <code>hskey-authreq-…</code> identifier to inspect or decide it.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="inline-form">
+                <input
+                  id="authId"
+                  class="input mono"
+                  placeholder="hskey-authreq-…"
+                  style="flex: 1; max-width: 420px"
+                />
+                <button type="button" class="btn btn-primary" id="authStatusBtn">Check status</button>
+                <button type="button" class="btn btn-ok" id="authApproveBtn">Approve</button>
+                <button type="button" class="btn btn-danger" id="authRejectBtn">Reject</button>
+              </div>
+              <div id="authSummary" class="pill-row" style="margin-top: 14px" hidden></div>
+              <pre id="authBody" class="pre" style="margin-top: 14px">Enter an auth ID to inspect or decide a pending authentication request.</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- Election -->
+        <section id="tab-election" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Coordinator election</h1>
+              <p class="page-desc">
+                Configure whether any node can automatically become coordinator or pin a specific primary node manually.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshElectionBtn">Refresh</button>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Election state</h2>
+                <p class="card-desc">Live snapshot from the control-plane election state machine.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Property</th>
+                    <th>Value</th>
+                  </tr>
+                </thead>
+                <tbody id="electionBody"></tbody>
+              </table>
+            </div>
+            <div class="card-body card-body-border">
+              <div id="electionActions" class="election-controls"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Health -->
+        <section id="tab-health" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Health</h1>
+              <p class="page-desc">
+                Live control-plane status, database connectivity, stealth gating, and relay configuration.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="refreshHealthBtn">Refresh</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="healthKpis">
+            <div class="kpi-card">
+              <div class="kpi-label">Control plane</div>
+              <div class="kpi-value" id="healthOverall">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Stealth gate</div>
+              <div class="kpi-value" id="healthStealth">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">XRay transport</div>
+              <div class="kpi-value" id="healthXray">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">DERP regions</div>
+              <div class="kpi-value" id="healthDerpCount">—</div>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Raw health response</h2>
+                <p class="card-desc">Payload returned by <code>GET /api/health</code>.</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="copyHealthBtn">Copy JSON</button>
+            </div>
+            <div class="card-body">
+              <pre id="healthBody" class="pre"></pre>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Modal Container -->
+    <div class="modal-backdrop" id="modalBackdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" id="modalDialog">
+        <div class="modal-head">
+          <h3 id="modalTitle"></h3>
+          <button type="button" class="btn btn-ghost btn-icon" id="modalCloseBtn" aria-label="Close modal">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
         </div>
-      </section>
-      <section id="tab-health" class="view">
-        <div class="toolbar"><button onclick="loadHealth()">Refresh</button></div>
-        <div class="card"><pre id="healthBody" class="pre"></pre></div>
-      </section>
-      <section id="tab-election" class="view">
-        <div class="toolbar">
-          <button onclick="loadElection()">Refresh</button>
-        </div>
-        <div class="card">
-          <table>
-            <thead>
-              <tr>
-                <th>Property</th>
-                <th>Value</th>
-              </tr>
-            </thead>
-            <tbody id="electionBody"></tbody>
-          </table>
-        </div>
-        <div id="electionActions" class="pill-row" style="margin-top: 14px"></div>
-      </section>
-    </main>
+        <form id="modalForm">
+          <div class="modal-body" id="modalBody"></div>
+          <div class="modal-error" id="modalError" hidden></div>
+          <div class="modal-foot" id="modalFoot"></div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Toast Stack -->
+    <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
     <script src="app.js"></script>
   </body>
 </html>

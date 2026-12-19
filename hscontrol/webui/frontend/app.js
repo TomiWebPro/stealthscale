@@ -1,76 +1,138 @@
+// StealthScale Admin Console — Tailscale-inspired WebUI
+"use strict";
+
 const esc = (s) =>
   String(s ?? "").replace(
     /[&<>"']/g,
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
   );
+
+const COPY_ICON =
+  '<svg class="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+
+const MONITOR_ICON =
+  '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>';
+
+const DOTS_ICON =
+  '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>';
+
+const VALID_TABS = new Set([
+  "nodes",
+  "users",
+  "keys",
+  "apikeys",
+  "policy",
+  "derp",
+  "vless",
+  "auth",
+  "election",
+  "health",
+]);
+
+const state = {
+  nodes: [],
+  users: [],
+  usersById: new Map(),
+  keys: [],
+  apiKeys: [],
+  health: null,
+  activeTab: "nodes",
+};
+
 function apiBase() {
-  // Use current prefix (/web or /admin) for API calls
   const p = location.pathname;
   if (p.startsWith("/admin")) return "/admin/api";
   return "/web/api";
 }
-function setTab(name) {
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
-  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("on", v.id === "tab-" + name));
-  if (name === "nodes") loadNodes();
-  if (name === "users") loadUsers();
-  if (name === "keys") loadKeys();
-  if (name === "apikeys") loadAPIKeys();
-  if (name === "auth") authStatus();
-  if (name === "policy") loadPolicy();
-  if (name === "derp") loadDERP();
-  if (name === "election") loadElection();
-  if (name === "health") loadHealth();
+
+// ---------- Theme ----------
+function currentTheme() {
+  const attr = document.documentElement.getAttribute("data-theme");
+  if (attr === "dark" || attr === "light") return attr;
+  return "light";
 }
+
+function setTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  try {
+    localStorage.setItem("stscale_theme", theme);
+  } catch (e) {}
+}
+
+function toggleTheme() {
+  setTheme(currentTheme() === "dark" ? "light" : "dark");
+}
+
+// ---------- Auth / Storage ----------
 function getAPIKey() {
-  return localStorage.getItem("stscale_apikey") || "";
-}
-function setAPIKey(k) {
-  if (k) localStorage.setItem("stscale_apikey", k);
-  else localStorage.removeItem("stscale_apikey");
-}
-function ensureAPIKey() {
-  if (getAPIKey()) return true;
-  const k = prompt(
-    "StealthScale API key required (WebUI auth).\nCreate one via: stscale apikeys create\nEnter API key (or cancel to continue unauth):",
-  );
-  if (k) {
-    setAPIKey(k.trim());
-    return true;
+  try {
+    return localStorage.getItem("stscale_apikey") || "";
+  } catch (e) {
+    return "";
   }
-  return false;
 }
+
+function setAPIKey(k) {
+  try {
+    if (k) localStorage.setItem("stscale_apikey", k);
+    else localStorage.removeItem("stscale_apikey");
+  } catch (e) {}
+  updateKeyIndicator();
+}
+
+function updateKeyIndicator() {
+  const dot = document.getElementById("keyIndicator");
+  if (dot) dot.hidden = !getAPIKey();
+}
+
 function toLogin() {
-  // No valid session or API key: hand off to the standalone login/setup
-  // page (auth.html works without any credential).
-  if (!location.pathname.endsWith("/auth.html")) location.href = "auth.html";
+  if (!location.pathname.endsWith("/auth.html")) {
+    location.href = "auth.html";
+  }
 }
+
+async function parseError(resp) {
+  const text = (await resp.text()).trim();
+  return text || `HTTP ${resp.status}`;
+}
+
+let authPromptPromise = null;
+
+function promptForAPIKeyOnce(message) {
+  if (!authPromptPromise) {
+    authPromptPromise = openAPIKeyModal(message).finally(() => {
+      authPromptPromise = null;
+    });
+  }
+  return authPromptPromise;
+}
+
 async function fetchJSON(path) {
   const headers = {};
   const key = getAPIKey();
   if (key) headers["Authorization"] = "Bearer " + key;
   const r = await fetch(apiBase() + path, { headers });
   if (r.status === 401) {
-    // Prompt for key on 401 and retry once
-    if (ensureAPIKey()) {
-      const key2 = getAPIKey();
-      const h2 = key2 ? { Authorization: "Bearer " + key2 } : {};
-      const r2 = await fetch(apiBase() + path, { headers: h2 });
+    const saved = await promptForAPIKeyOnce("Authentication required. Provide an API key or sign in.");
+    if (saved) {
+      const k2 = getAPIKey();
+      const r2 = await fetch(apiBase() + path, {
+        headers: k2 ? { Authorization: "Bearer " + k2 } : {},
+      });
       if (r2.status === 401) {
         toLogin();
         throw new Error("authentication required — redirecting to login");
       }
-      if (!r2.ok) throw new Error(await r2.text());
+      if (!r2.ok) throw new Error(await parseError(r2));
       return r2.json();
     }
     toLogin();
     throw new Error("authentication required — redirecting to login");
   }
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) throw new Error(await parseError(r));
   return r.json();
 }
-// fetchJSONMethod sends a state-changing request (POST/DELETE) with
-// the stored API key, mirroring fetchJSON's 401-retry behaviour.
+
 async function fetchJSONMethod(path, method, body) {
   const doFetch = (key) => {
     const headers = { "Content-Type": "application/json" };
@@ -80,109 +142,932 @@ async function fetchJSONMethod(path, method, body) {
     return fetch(apiBase() + path, opts);
   };
   let r = await doFetch(getAPIKey());
-  if (r.status === 401 && ensureAPIKey()) {
-    r = await doFetch(getAPIKey());
+  if (r.status === 401) {
+    const saved = await promptForAPIKeyOnce("Authentication required to perform this action.");
+    if (saved) r = await doFetch(getAPIKey());
   }
   if (r.status === 401) {
     toLogin();
     throw new Error("authentication required — redirecting to login");
   }
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) throw new Error(await parseError(r));
   return r.json();
 }
+
+// ---------- Toasts ----------
+function toast(message, type = "info") {
+  const container = document.getElementById("toastContainer");
+  if (!container) return;
+  const el = document.createElement("div");
+  el.className = `toast is-${type}`;
+  el.textContent = message;
+  container.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transform = "translateY(4px)";
+    el.style.transition = "opacity 0.18s ease, transform 0.18s ease";
+    setTimeout(() => el.remove(), 200);
+  }, 3600);
+}
+
+// ---------- Clipboard ----------
+async function copyText(text, btn) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  if (btn) {
+    btn.classList.add("is-copied");
+    setTimeout(() => btn.classList.remove("is-copied"), 1100);
+  }
+  toast("Copied to clipboard", "ok");
+}
+
+// ---------- Formatting ----------
+function formatDate(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function isPast(iso) {
+  if (!iso) return false;
+  const d = new Date(iso);
+  return !Number.isNaN(d.getTime()) && d.getTime() <= Date.now();
+}
+
+function userLabel(uid) {
+  if (!uid && uid !== 0) return { name: "Tagged / unassigned", initials: "—", sub: "" };
+  const key = String(uid);
+  const u = state.usersById.get(key);
+  if (!u) return { name: `User #${key}`, initials: key.slice(0, 2), sub: "" };
+  const display = u.displayName || u.name || `User #${key}`;
+  const initials = display
+    .split(/[\s@._-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0])
+    .join("")
+    .toUpperCase();
+  return { name: display, initials: initials || "?", sub: u.email || `ID ${key}` };
+}
+
+function truncateMiddle(str, start = 8, end = 6) {
+  const s = String(str || "");
+  if (s.length <= start + end + 3) return s;
+  return s.slice(0, start) + "…" + s.slice(-end);
+}
+
+function setBanner(id, message, type) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.textContent = "";
+    el.className = "inline-banner";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = message;
+  el.className = `inline-banner is-${type}`;
+}
+
+function updateTabCount(name, count) {
+  const el = document.getElementById(`tab-count-${name}`);
+  if (el) el.textContent = typeof count === "number" ? String(count) : "";
+}
+
+function emptyRow(cols, title, desc) {
+  return `<tr><td colspan="${cols}" class="empty-cell">
+    <div class="empty-state">
+      ${MONITOR_ICON}
+      <div class="empty-title">${esc(title)}</div>
+      ${desc ? `<div class="empty-desc">${esc(desc)}</div>` : ""}
+    </div>
+  </td></tr>`;
+}
+
+// ---------- Dropdown Menus ----------
+function closeAllMenus() {
+  document.querySelectorAll(".dropdown-menu").forEach((m) => (m.hidden = true));
+  document.querySelectorAll("[aria-expanded='true']").forEach((b) => b.setAttribute("aria-expanded", "false"));
+}
+
+// ---------- Modal System ----------
+let modalCleanup = null;
+
+function openModal({ title, bodyHTML, submitLabel = "Save", submitClass = "btn-primary", cancelLabel = "Cancel", hideSubmit = false, onSubmit }) {
+  return new Promise((resolve) => {
+    const backdrop = document.getElementById("modalBackdrop");
+    const titleEl = document.getElementById("modalTitle");
+    const bodyEl = document.getElementById("modalBody");
+    const footEl = document.getElementById("modalFoot");
+    const errEl = document.getElementById("modalError");
+    const form = document.getElementById("modalForm");
+    const closeBtn = document.getElementById("modalCloseBtn");
+
+    if (modalCleanup) modalCleanup(null);
+
+    titleEl.textContent = title;
+    bodyEl.innerHTML = bodyHTML;
+    errEl.hidden = true;
+    errEl.textContent = "";
+
+    footEl.innerHTML = "";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn";
+    cancelBtn.textContent = cancelLabel;
+    footEl.appendChild(cancelBtn);
+
+    let submitBtn = null;
+    if (!hideSubmit) {
+      submitBtn = document.createElement("button");
+      submitBtn.type = "submit";
+      submitBtn.className = `btn ${submitClass}`;
+      submitBtn.textContent = submitLabel;
+      footEl.appendChild(submitBtn);
+    }
+
+    const close = (value) => {
+      backdrop.hidden = true;
+      document.removeEventListener("keydown", onKey);
+      form.removeEventListener("submit", onFormSubmit);
+      cancelBtn.removeEventListener("click", onCancel);
+      closeBtn.removeEventListener("click", onCancel);
+      backdrop.removeEventListener("click", onBackdrop);
+      modalCleanup = null;
+      resolve(value);
+    };
+
+    const onCancel = () => close(null);
+    const onBackdrop = (e) => {
+      if (e.target === backdrop) close(null);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") close(null);
+    };
+    const onFormSubmit = async (e) => {
+      e.preventDefault();
+      if (!onSubmit) {
+        close(true);
+        return;
+      }
+      errEl.hidden = true;
+      errEl.textContent = "";
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const result = await onSubmit(bodyEl, errEl);
+        if (result !== false) {
+          close(result === undefined ? true : result);
+        }
+      } catch (err) {
+        errEl.textContent = err.message || String(err);
+        errEl.hidden = false;
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    };
+
+    modalCleanup = close;
+    backdrop.hidden = false;
+    document.addEventListener("keydown", onKey);
+    form.addEventListener("submit", onFormSubmit);
+    cancelBtn.addEventListener("click", onCancel);
+    closeBtn.addEventListener("click", onCancel);
+    backdrop.addEventListener("click", onBackdrop);
+
+    const firstInput = bodyEl.querySelector("input, select, textarea");
+    if (firstInput) setTimeout(() => firstInput.focus(), 20);
+  });
+}
+
+function showSecretModal(title, description, secret) {
+  return openModal({
+    title,
+    bodyHTML: `
+      <p>${esc(description)}</p>
+      <div class="secret-box">
+        <code>${esc(secret)}</code>
+        <button type="button" class="btn btn-sm" id="modalCopySecretBtn">Copy</button>
+      </div>
+    `,
+    cancelLabel: "Done",
+    hideSubmit: true,
+  }).then(() => {});
+}
+
+// Attach modal secret copy via delegation
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("#modalCopySecretBtn");
+  if (!btn) return;
+  const code = btn.closest(".secret-box")?.querySelector("code");
+  if (code) copyText(code.textContent, btn);
+});
+
+function confirmModal({ title, message, confirmLabel = "Confirm", danger = false }) {
+  return openModal({
+    title,
+    bodyHTML: `<p>${esc(message)}</p>`,
+    submitLabel: confirmLabel,
+    submitClass: danger ? "btn-danger-solid" : "btn-primary",
+    onSubmit: async () => true,
+  });
+}
+
+function openAPIKeyModal(message) {
+  const current = getAPIKey();
+  return openModal({
+    title: "API Key",
+    bodyHTML: `
+      <p>${esc(message || "Enter a StealthScale API key to store in your browser (localStorage). Leave empty to clear.")}</p>
+      <label class="field">
+        <span class="field-label">API key</span>
+        <input id="modalApiKey" class="input mono" type="password" value="${esc(current)}" placeholder="hskey-api-..." autocomplete="off" />
+        <span class="field-hint">Sent via <code>Authorization: Bearer &lt;key&gt;</code>.</span>
+      </label>
+    `,
+    submitLabel: "Save key",
+    onSubmit: async (bodyEl) => {
+      const val = bodyEl.querySelector("#modalApiKey").value.trim();
+      setAPIKey(val);
+      toast(val ? "API key saved" : "API key cleared", "ok");
+      return Boolean(val);
+    },
+  });
+}
+
+async function openChangePasswordModal() {
+  await openModal({
+    title: "Change password",
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">Current password</span>
+        <input id="modalCurPw" class="input" type="password" required autocomplete="current-password" />
+      </label>
+      <label class="field">
+        <span class="field-label">New password</span>
+        <input id="modalNewPw" class="input" type="password" required minlength="8" autocomplete="new-password" />
+        <span class="field-hint">Minimum 8 characters. All active sessions will be signed out.</span>
+      </label>
+    `,
+    submitLabel: "Update password",
+    onSubmit: async (bodyEl) => {
+      const cur = bodyEl.querySelector("#modalCurPw").value;
+      const next = bodyEl.querySelector("#modalNewPw").value;
+      await fetchJSONMethod("/account/password", "POST", { currentPassword: cur, newPassword: next });
+      toast("Password changed — redirecting to sign in", "ok");
+      setTimeout(() => {
+        location.href = "auth.html";
+      }, 600);
+      return true;
+    },
+  });
+}
+
 async function logout() {
   try {
     await fetchJSONMethod("/logout", "POST");
   } catch (e) {
-    // Logged out (or never logged in) either way — land on login.
+    // Proceed to login either way.
   }
   setAPIKey(null);
   location.href = "auth.html";
 }
-async function changePassword() {
-  const cur = prompt("Current password:");
-  if (cur === null) return;
-  const next = prompt("New password (min 8 characters):");
-  if (next === null) return;
-  try {
-    await fetchJSONMethod("/account/password", "POST", { currentPassword: cur, newPassword: next });
-    alert("Password changed — please sign in again.");
-    location.href = "auth.html";
-  } catch (e) {
-    alert("Password change failed: " + e.message);
+
+// ---------- Navigation ----------
+function setTab(name, updateHash = true) {
+  if (!VALID_TABS.has(name)) name = "nodes";
+  state.activeTab = name;
+  closeAllMenus();
+  document.querySelectorAll(".tabs .tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("on", v.id === "tab-" + name));
+  if (updateHash && location.hash !== "#" + name) {
+    history.replaceState(null, "", "#" + name);
   }
+  if (name === "nodes") loadNodes();
+  if (name === "users") loadUsers();
+  if (name === "keys") loadKeys();
+  if (name === "apikeys") loadAPIKeys();
+  if (name === "auth" && document.getElementById("authId").value.trim()) authStatus();
+  if (name === "policy") loadPolicy();
+  if (name === "derp") loadDERP();
+  if (name === "vless") populateVlessSelect();
+  if (name === "election") loadElection();
+  if (name === "health") loadHealth();
 }
-async function promptAPIKey() {
-  const k = prompt("Enter API key to store in localStorage:");
-  if (k !== null) {
-    setAPIKey(k.trim());
-    alert(k.trim() ? "API key saved (localStorage)" : "API key cleared");
+
+// ---------- Nodes (Machines) ----------
+function populateVlessSelect() {
+  const sel = document.getElementById("vlessNodeSelect");
+  if (!sel) return;
+  const cur = document.getElementById("vlessId")?.value.trim() || sel.value;
+  sel.innerHTML =
+    '<option value="">Select a machine…</option>' +
+    state.nodes
+      .map(
+        (n) =>
+          `<option value="${esc(n.id)}"${String(n.id) === cur ? " selected" : ""}>${esc(n.hostname || n.givenName || "node-" + n.id)} (ID ${esc(n.id)})</option>`,
+      )
+      .join("");
+}
+
+function renderNodes() {
+  const q = (document.getElementById("nodesSearch")?.value || "").trim().toLowerCase();
+  const list = state.nodes.filter((n) => {
+    if (!q) return true;
+    const owner = userLabel(n.userID).name.toLowerCase();
+    const hay = [
+      n.id,
+      n.hostname,
+      n.givenName,
+      n.userID,
+      owner,
+      ...(n.ips || []),
+      ...(n.tags || []),
+      n.vless?.port,
+      n.vless?.security,
+      n.vless?.uuid,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  const count = document.getElementById("nodes-count");
+  if (count) {
+    count.textContent = q
+      ? `${list.length} of ${state.nodes.length} machines`
+      : `${state.nodes.length} ${state.nodes.length === 1 ? "machine" : "machines"}`;
   }
+
+  // Update KPIs
+  const tagged = state.nodes.filter((n) => (n.tags || []).length > 0).length;
+  const withExpiry = state.nodes.filter((n) => Boolean(n.expiry)).length;
+  const withOverride = state.nodes.filter((n) => Boolean(n.vless?.address || n.vless?.security)).length;
+  const setText = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(v);
+  };
+  setText("kpiTotalNodes", state.nodes.length);
+  setText("kpiTaggedNodes", tagged);
+  setText("kpiExpiringNodes", withExpiry);
+  setText("kpiOverrideNodes", withOverride);
+  updateTabCount("nodes", state.nodes.length);
+
+  const tbody = document.getElementById("nodesBody");
+  if (!list.length) {
+    tbody.innerHTML = emptyRow(
+      7,
+      state.nodes.length ? "No matching machines" : "No machines registered yet",
+      state.nodes.length ? "Try clearing your search filter." : "Generate an auth key to register your first device.",
+    );
+    return;
+  }
+
+  tbody.innerHTML = list
+    .map((n) => {
+      const name = n.hostname || n.givenName || `node-${n.id}`;
+      const owner = userLabel(n.userID);
+      const ips = (n.ips || [])
+        .map(
+          (ip) =>
+            `<button type="button" class="copy-btn" data-copy="${esc(ip)}" title="Copy IP">${esc(ip)}${COPY_ICON}</button>`,
+        )
+        .join("");
+      const tags = (n.tags || []).length
+        ? `<div class="tag-list">${(n.tags || []).map((t) => `<span class="pill pill-neutral mono">${esc(t)}</span>`).join("")}</div>`
+        : '<span class="dim">—</span>';
+
+      const expiryPill = !n.expiry
+        ? '<span class="pill pill-neutral">Never</span>'
+        : isPast(n.expiry)
+          ? `<span class="pill pill-err" title="${esc(formatDate(n.expiry))}"><span class="pill-dot"></span>Expired</span>`
+          : `<span class="pill pill-ok" title="${esc(formatDate(n.expiry))}">${esc(formatDate(n.expiry))}</span>`;
+
+      const vlessPort = n.vless?.port ?? "—";
+      const vlessSec = n.vless?.security || "";
+      const vlessUuid = n.vless?.uuid || "";
+
+      return `<tr>
+        <td>
+          <div class="machine-cell">
+            <div class="machine-icon">${MONITOR_ICON}</div>
+            <div>
+              <div class="machine-name">${esc(name)}</div>
+              <div class="machine-sub mono">ID ${esc(n.id)}${n.givenName && n.givenName !== name ? " · " + esc(n.givenName) : ""}</div>
+            </div>
+          </div>
+        </td>
+        <td>
+          <div class="owner-cell">
+            <span class="avatar">${esc(owner.initials)}</span>
+            <div>
+              <div class="owner-name">${esc(owner.name)}</div>
+              ${owner.sub ? `<div class="owner-sub">${esc(owner.sub)}</div>` : ""}
+            </div>
+          </div>
+        </td>
+        <td><div class="ip-stack">${ips || '<span class="dim">—</span>'}</div></td>
+        <td>${tags}</td>
+        <td>
+          <div class="vless-cell">
+            <div class="vless-meta">
+              <span class="pill pill-blue mono">:${esc(vlessPort)}</span>
+              ${vlessSec ? `<span class="pill pill-ok mono">${esc(vlessSec)}</span>` : ""}
+            </div>
+            ${
+              vlessUuid
+                ? `<button type="button" class="copy-btn vless-uuid" data-copy="${esc(vlessUuid)}" title="Copy UUID: ${esc(vlessUuid)}">${esc(truncateMiddle(vlessUuid, 8, 6))}${COPY_ICON}</button>`
+                : ""
+            }
+          </div>
+        </td>
+        <td>${expiryPill}</td>
+        <td class="td-actions">
+          <div class="row-actions">
+            <button type="button" class="btn btn-xs" data-action="node-vless" data-id="${esc(n.id)}">VLESS</button>
+            <div class="row-menu-wrap">
+              <button type="button" class="btn btn-ghost btn-icon" data-action="toggle-row-menu" aria-label="More actions" aria-expanded="false">${DOTS_ICON}</button>
+              <div class="dropdown-menu" hidden>
+                <button type="button" class="dropdown-item" data-action="node-rename" data-id="${esc(n.id)}" data-name="${esc(name)}">Rename machine</button>
+                <button type="button" class="dropdown-item" data-action="node-tags" data-id="${esc(n.id)}" data-tags="${esc((n.tags || []).join(","))}">Edit ACL tags</button>
+                <button type="button" class="dropdown-item" data-action="node-routes" data-id="${esc(n.id)}">Approve routes</button>
+                <button type="button" class="dropdown-item" data-action="node-expire" data-id="${esc(n.id)}" data-name="${esc(name)}" data-expiry="${esc(n.expiry || "")}">Set key expiry</button>
+                <button type="button" class="dropdown-item" data-action="node-vless" data-id="${esc(n.id)}">Inspect VLESS URI</button>
+                <div class="dropdown-divider"></div>
+                <button type="button" class="dropdown-item dropdown-danger" data-action="node-delete" data-id="${esc(n.id)}" data-name="${esc(name)}">Remove machine</button>
+              </div>
+            </div>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join("");
 }
+
 async function loadNodes() {
   try {
     const d = await fetchJSON("/nodes");
-    const tbody = document.getElementById("nodesBody");
-    const count = document.getElementById("nodes-count");
-    count.textContent = (d.nodes || []).length + " nodes";
-    tbody.innerHTML =
-      (d.nodes || [])
-        .map(
-          (n) => `<tr>
-      <td class="mono">${esc(n.id)}</td>
-      <td>${esc(n.hostname || n.givenName)}</td>
-      <td class="mono">${esc(n.userID)}</td>
-      <td class="mono">${esc((n.ips || []).join(", "))}</td>
-      <td class="mono">${esc((n.tags || []).join(", "))}</td>
-      <td class="mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis">vless port ${esc(n.vless?.port)}<br><span class="dim">${esc(n.vless?.uuid || "")}</span></td>
-      <td class="actions">
-        <button onclick="nodeExpire('${esc(n.id)}','${esc(n.hostname || n.givenName)}')">Expire</button>
-        <button onclick="nodeRename('${esc(n.id)}','${esc(n.hostname || n.givenName)}')">Rename</button>
-        <button onclick="nodeTags('${esc(n.id)}')">Tag</button>
-        <button onclick="nodeRoutes('${esc(n.id)}')">Routes</button>
-      </td>
-    </tr>`,
-        )
-        .join("") || '<tr><td colspan="7" class="dim" style="text-align:center;padding:30px">No nodes</td></tr>';
+    state.nodes = d.nodes || [];
+    renderNodes();
+    populateVlessSelect();
   } catch (e) {
-    document.getElementById("nodesBody").innerHTML = '<tr><td colspan="7" class="dim">' + esc(e.message) + "</td></tr>";
+    document.getElementById("nodesBody").innerHTML = emptyRow(7, "Failed to load machines", e.message);
   }
 }
-async function loadUsers() {
+
+async function openNodeExpireModal(id, hostname, currentExpiry) {
+  await openModal({
+    title: `Set expiry for ${hostname || id}`,
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">Expiry timestamp (RFC3339 or <code>never</code>)</span>
+        <input id="modalExpiry" class="input mono" value="${esc(currentExpiry || "never")}" placeholder="2030-01-01T00:00:00Z or never" />
+        <span class="field-hint">Use <code>never</code> to disable key expiry for this machine.</span>
+      </label>
+    `,
+    submitLabel: "Update expiry",
+    onSubmit: async (bodyEl) => {
+      const val = bodyEl.querySelector("#modalExpiry").value.trim();
+      if (!val) throw new Error("Enter an RFC3339 timestamp or 'never'.");
+      await fetchJSONMethod(`/nodes/${encodeURIComponent(id)}/expire`, "POST", { expiry: val });
+      toast("Machine expiry updated", "ok");
+      loadNodes();
+      return true;
+    },
+  });
+}
+
+async function openNodeRenameModal(id, hostname) {
+  await openModal({
+    title: `Rename ${hostname || id}`,
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">New hostname</span>
+        <input id="modalName" class="input" value="${esc(hostname || "")}" required />
+      </label>
+    `,
+    submitLabel: "Rename",
+    onSubmit: async (bodyEl) => {
+      const name = bodyEl.querySelector("#modalName").value.trim();
+      if (!name) throw new Error("Hostname cannot be empty.");
+      await fetchJSONMethod(`/nodes/${encodeURIComponent(id)}/rename`, "POST", { name });
+      toast("Machine renamed", "ok");
+      loadNodes();
+      return true;
+    },
+  });
+}
+
+async function openNodeTagsModal(id, currentTagsStr) {
+  await openModal({
+    title: `Edit ACL tags (Node ${id})`,
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">Tags (comma-separated)</span>
+        <input id="modalTags" class="input mono" value="${esc(currentTagsStr || "")}" placeholder="tag:server, tag:db" required />
+        <span class="field-hint">Must match tags permitted by your ACL policy <code>tagOwners</code>.</span>
+      </label>
+    `,
+    submitLabel: "Save tags",
+    onSubmit: async (bodyEl) => {
+      const raw = bodyEl.querySelector("#modalTags").value;
+      const tags = raw
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      if (tags.length === 0) throw new Error("Enter at least one tag.");
+      await fetchJSONMethod(`/nodes/${encodeURIComponent(id)}/tags`, "POST", { tags });
+      toast("Machine tags updated", "ok");
+      loadNodes();
+      return true;
+    },
+  });
+}
+
+async function openNodeRoutesModal(id) {
+  await openModal({
+    title: `Approve subnet routes (Node ${id})`,
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">Approved CIDR routes (comma-separated)</span>
+        <input id="modalRoutes" class="input mono" placeholder="10.0.0.0/24, 192.168.0.0/16" />
+        <span class="field-hint">Leave empty to clear all approved routes on this machine.</span>
+      </label>
+    `,
+    submitLabel: "Save routes",
+    onSubmit: async (bodyEl) => {
+      const raw = bodyEl.querySelector("#modalRoutes").value;
+      const routes = raw
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      await fetchJSONMethod(`/nodes/${encodeURIComponent(id)}/routes`, "POST", { routes });
+      toast(routes.length ? "Approved routes updated" : "Approved routes cleared", "ok");
+      loadNodes();
+      return true;
+    },
+  });
+}
+
+async function deleteNode(id, name) {
+  const ok = await confirmModal({
+    title: `Remove ${name || id}?`,
+    message: `This deletes machine ID ${id} from the tailnet and disconnects its control-plane stream.`,
+    confirmLabel: "Remove machine",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await fetchJSONMethod(`/nodes/${encodeURIComponent(id)}`, "DELETE");
+    toast(`Removed ${name || "node " + id}`, "ok");
+    loadNodes();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+// ---------- Users ----------
+function renderUsers() {
+  const q = (document.getElementById("usersSearch")?.value || "").trim().toLowerCase();
+  const list = state.users.filter((u) => {
+    if (!q) return true;
+    return [u.id, u.name, u.displayName, u.email, u.provider].join(" ").toLowerCase().includes(q);
+  });
+  const count = document.getElementById("users-count");
+  if (count) count.textContent = `${list.length} ${list.length === 1 ? "user" : "users"}`;
+  updateTabCount("users", state.users.length);
+
+  const tbody = document.getElementById("usersBody");
+  if (!list.length) {
+    tbody.innerHTML = emptyRow(4, "No users found", state.users.length ? "Try a different search." : "Click 'Add user' to create one.");
+    return;
+  }
+
+  tbody.innerHTML = list
+    .map((u) => {
+      const info = userLabel(u.id);
+      return `<tr>
+        <td>
+          <div class="owner-cell">
+            <span class="avatar">${esc(info.initials)}</span>
+            <div>
+              <div class="owner-name">${esc(u.displayName || u.name || "—")}</div>
+              ${u.name && u.displayName && u.displayName !== u.name ? `<div class="owner-sub mono">${esc(u.name)}</div>` : ""}
+            </div>
+          </div>
+        </td>
+        <td class="mono dim">${esc(u.id)}</td>
+        <td>${u.email ? esc(u.email) : '<span class="dim">—</span>'}</td>
+        <td>${u.provider ? `<span class="pill pill-neutral">${esc(u.provider)}</span>` : '<span class="pill pill-neutral">local</span>'}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+async function loadUsers(silent = false) {
   try {
     const d = await fetchJSON("/users");
-    document.getElementById("usersBody").innerHTML =
-      (d.users || [])
-        .map(
-          (u) => `<tr>
-      <td class="mono">${esc(u.id)}</td><td>${esc(u.name)}</td><td>${esc(u.email)}</td><td>${esc(u.provider)}</td>
-    </tr>`,
-        )
-        .join("") || '<tr><td colspan="4" class="dim" style="text-align:center;padding:30px">No users</td></tr>';
+    state.users = d.users || [];
+    state.usersById = new Map(state.users.map((u) => [String(u.id), u]));
+    renderUsers();
+    if (state.nodes.length) renderNodes();
   } catch (e) {
-    document.getElementById("usersBody").innerHTML = '<tr><td colspan="4" class="dim">' + esc(e.message) + "</td></tr>";
+    if (!silent) {
+      document.getElementById("usersBody").innerHTML = emptyRow(4, "Failed to load users", e.message);
+    }
   }
 }
+
+async function openCreateUserModal() {
+  await openModal({
+    title: "Add user",
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">Username</span>
+        <input id="modalUserName" class="input" placeholder="e.g. alice" required />
+      </label>
+      <label class="field">
+        <span class="field-label">Email (optional)</span>
+        <input id="modalUserEmail" class="input" type="email" placeholder="alice@example.com" />
+      </label>
+    `,
+    submitLabel: "Create user",
+    onSubmit: async (bodyEl) => {
+      const name = bodyEl.querySelector("#modalUserName").value.trim();
+      const email = bodyEl.querySelector("#modalUserEmail").value.trim();
+      if (!name) throw new Error("Username is required.");
+      await fetchJSONMethod("/users", "POST", { name, email });
+      toast(`User "${name}" created`, "ok");
+      loadUsers();
+      return true;
+    },
+  });
+}
+
+// ---------- PreAuth Keys ----------
+function renderKeys() {
+  const q = (document.getElementById("keysSearch")?.value || "").trim().toLowerCase();
+  const list = state.keys.filter((k) => {
+    if (!q) return true;
+    return [k.id, k.key, k.prefix, k.userID, userLabel(k.userID).name].join(" ").toLowerCase().includes(q);
+  });
+  const count = document.getElementById("keys-count");
+  if (count) count.textContent = `${list.length} ${list.length === 1 ? "key" : "keys"}`;
+  updateTabCount("keys", state.keys.length);
+
+  const tbody = document.getElementById("keysBody");
+  if (!list.length) {
+    tbody.innerHTML = emptyRow(6, "No auth keys found", state.keys.length ? "Try a different filter." : "Generate an auth key to onboard machines.");
+    return;
+  }
+
+  tbody.innerHTML = list
+    .map((k) => {
+      const owner = userLabel(k.userID);
+      const expired = isPast(k.expiry);
+      const badges = [];
+      if (expired) badges.push('<span class="pill pill-err"><span class="pill-dot"></span>Expired</span>');
+      else if (k.used && !k.reusable) badges.push('<span class="pill pill-neutral">Used</span>');
+      else badges.push('<span class="pill pill-ok"><span class="pill-dot"></span>Active</span>');
+      if (k.reusable) badges.push('<span class="pill pill-blue">Reusable</span>');
+      if (k.ephemeral) badges.push('<span class="pill pill-warn">Ephemeral</span>');
+
+      const displayKey = k.key || k.prefix || "—";
+      return `<tr>
+        <td>
+          <button type="button" class="copy-btn" data-copy="${esc(displayKey)}" title="Copy key">${esc(truncateMiddle(displayKey, 14, 6))}${COPY_ICON}</button>
+        </td>
+        <td class="mono dim">${esc(k.id)}</td>
+        <td>${esc(owner.name)}</td>
+        <td><div class="tag-list">${badges.join("")}</div></td>
+        <td class="mono">${esc(k.expiry ? formatDate(k.expiry) : "Never")}</td>
+        <td class="td-actions">
+          <div class="row-actions">
+            <button type="button" class="btn btn-xs" data-action="key-expire" data-id="${esc(k.id)}">Expire</button>
+            <button type="button" class="btn btn-xs btn-danger" data-action="key-delete" data-id="${esc(k.id)}">Delete</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
 async function loadKeys() {
   try {
     const d = await fetchJSON("/preauthkeys");
-    document.getElementById("keysBody").innerHTML =
-      (d.preAuthKeys || [])
-        .map(
-          (k) => `<tr>
-      <td class="mono">${esc(k.id)}</td><td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis">${esc(k.key)}</td>
-      <td class="mono">${esc(k.userID)}</td><td>${k.reusable ? "yes" : "no"}</td><td>${k.used ? "yes" : "no"}</td><td class="mono">${esc(k.expiry)}</td>
-      <td class="actions">
-        <button onclick="keyExpire('${esc(k.id)}')">Expire</button>
-        <button onclick="keyDelete('${esc(k.id)}')">Delete</button>
-      </td>
-    </tr>`,
-        )
-        .join("") || '<tr><td colspan="7" class="dim" style="text-align:center;padding:30px">No keys</td></tr>';
+    state.keys = d.preAuthKeys || [];
+    renderKeys();
   } catch (e) {
-    document.getElementById("keysBody").innerHTML = '<tr><td colspan="7" class="dim">' + esc(e.message) + "</td></tr>";
+    document.getElementById("keysBody").innerHTML = emptyRow(6, "Failed to load auth keys", e.message);
   }
 }
+
+async function openCreateKeyModal() {
+  const userOpts =
+    '<option value="">Tagged only (no owner)</option>' +
+    state.users.map((u) => `<option value="${esc(u.id)}">${esc(u.displayName || u.name)} (ID ${esc(u.id)})</option>`).join("");
+  await openModal({
+    title: "Generate auth key",
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">Owner</span>
+        <select id="modalKeyUser" class="input">${userOpts}</select>
+      </label>
+      <label class="field">
+        <span class="field-label">ACL tags (optional, comma-separated)</span>
+        <input id="modalKeyTags" class="input mono" placeholder="tag:server" />
+      </label>
+      <label class="field">
+        <span class="field-label">Expiration (optional RFC3339)</span>
+        <input id="modalKeyExpiry" class="input mono" placeholder="Leave empty for server default" />
+      </label>
+      <label class="checkbox-row"><input type="checkbox" id="modalKeyReusable" /> Reusable (can register multiple machines)</label>
+      <label class="checkbox-row"><input type="checkbox" id="modalKeyEphemeral" /> Ephemeral (removed shortly after going offline)</label>
+    `,
+    submitLabel: "Generate key",
+    onSubmit: async (bodyEl) => {
+      const uidRaw = bodyEl.querySelector("#modalKeyUser").value;
+      const tagsRaw = bodyEl.querySelector("#modalKeyTags").value;
+      const expiry = bodyEl.querySelector("#modalKeyExpiry").value.trim();
+      const body = {
+        reusable: bodyEl.querySelector("#modalKeyReusable").checked,
+        ephemeral: bodyEl.querySelector("#modalKeyEphemeral").checked,
+      };
+      if (uidRaw) body.userID = parseInt(uidRaw, 10);
+      const tags = tagsRaw
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      if (tags.length) body.aclTags = tags;
+      if (expiry) body.expiry = expiry;
+
+      const d = await fetchJSONMethod("/preauthkeys", "POST", body);
+      loadKeys();
+      const keyVal = d.preAuthKey?.key || d.key || "";
+      if (keyVal) {
+        setTimeout(() => showSecretModal("Auth key generated", "Copy this pre-auth key now.", keyVal), 50);
+      } else {
+        toast("Auth key generated", "ok");
+      }
+      return true;
+    },
+  });
+}
+
+async function keyExpire(id) {
+  const ok = await confirmModal({
+    title: `Expire auth key ${id}?`,
+    message: "This key will no longer be usable to register new machines.",
+    confirmLabel: "Expire key",
+  });
+  if (!ok) return;
+  try {
+    await fetchJSONMethod(`/preauthkeys/${encodeURIComponent(id)}/expire`, "POST", {});
+    toast(`Auth key ${id} expired`, "ok");
+    loadKeys();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function keyDelete(id) {
+  const ok = await confirmModal({
+    title: `Delete auth key ${id}?`,
+    message: "This action cannot be undone.",
+    confirmLabel: "Delete key",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await fetchJSONMethod(`/preauthkeys/${encodeURIComponent(id)}`, "DELETE");
+    toast(`Auth key ${id} deleted`, "ok");
+    loadKeys();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+// ---------- API Keys ----------
+function renderAPIKeys() {
+  updateTabCount("apikeys", state.apiKeys.length);
+  const tbody = document.getElementById("apiKeysBody");
+  if (!state.apiKeys.length) {
+    tbody.innerHTML = emptyRow(7, "No API keys yet", "Generate an API key for CLI or programmatic control-plane access.");
+    return;
+  }
+  tbody.innerHTML = state.apiKeys
+    .map((k) => {
+      const expired = isPast(k.expiration);
+      const status = expired
+        ? '<span class="pill pill-err"><span class="pill-dot"></span>Expired</span>'
+        : '<span class="pill pill-ok"><span class="pill-dot"></span>Active</span>';
+      return `<tr>
+        <td>
+          <button type="button" class="copy-btn" data-copy="${esc(k.prefix)}" title="Copy prefix">${esc(k.prefix)}${COPY_ICON}</button>
+        </td>
+        <td class="mono dim">${esc(k.id)}</td>
+        <td class="mono">${k.userID != null ? esc(userLabel(k.userID).name) : '<span class="dim">—</span>'}</td>
+        <td>${status}</td>
+        <td class="mono">${esc(formatDate(k.createdAt))}</td>
+        <td class="mono">${esc(k.expiration ? formatDate(k.expiration) : "Never")}</td>
+        <td class="td-actions">
+          <div class="row-actions">
+            <button type="button" class="btn btn-xs" data-action="apikey-expire" data-id="${esc(k.id)}">Expire</button>
+            <button type="button" class="btn btn-xs btn-danger" data-action="apikey-delete" data-id="${esc(k.id)}">Delete</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
+async function loadAPIKeys() {
+  try {
+    const d = await fetchJSON("/apikeys");
+    state.apiKeys = d.apiKeys || [];
+    renderAPIKeys();
+  } catch (e) {
+    document.getElementById("apiKeysBody").innerHTML = emptyRow(7, "Failed to load API keys", e.message);
+  }
+}
+
+async function openCreateAPIKeyModal() {
+  await openModal({
+    title: "Generate API key",
+    bodyHTML: `
+      <label class="field">
+        <span class="field-label">Expiration (RFC3339 timestamp, optional)</span>
+        <input id="modalApiExpiry" class="input mono" placeholder="Leave empty for never" />
+        <span class="field-hint">The full key is shown exactly once upon creation.</span>
+      </label>
+    `,
+    submitLabel: "Generate key",
+    onSubmit: async (bodyEl) => {
+      const expiry = bodyEl.querySelector("#modalApiExpiry").value.trim();
+      const d = await fetchJSONMethod("/apikeys", "POST", expiry ? { expiry } : {});
+      loadAPIKeys();
+      if (d.key) {
+        setTimeout(() => showSecretModal("API key created", "Copy this key now — it will not be shown again.", d.key), 50);
+      } else {
+        toast("API key created", "ok");
+      }
+      return true;
+    },
+  });
+}
+
+async function apiKeyExpire(id) {
+  const ok = await confirmModal({
+    title: `Expire API key ${id}?`,
+    message: "Requests using this key will immediately be rejected.",
+    confirmLabel: "Expire key",
+  });
+  if (!ok) return;
+  try {
+    await fetchJSONMethod(`/apikeys/${encodeURIComponent(id)}/expire`, "POST", {});
+    toast(`API key ${id} expired`, "ok");
+    loadAPIKeys();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function apiKeyDelete(id) {
+  const ok = await confirmModal({
+    title: `Delete API key ${id}?`,
+    message: "This action cannot be undone.",
+    confirmLabel: "Delete key",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await fetchJSONMethod(`/apikeys/${encodeURIComponent(id)}`, "DELETE");
+    toast(`API key ${id} deleted`, "ok");
+    loadAPIKeys();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+// ---------- Policy (Access Controls) ----------
 async function loadPolicy() {
   try {
     const d = await fetchJSON("/policy");
@@ -193,60 +1078,194 @@ async function loadPolicy() {
     document.getElementById("policyBody").textContent = e.message;
   }
 }
+
+function formatTextareaJSON(id, bannerId) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  try {
+    const parsed = JSON.parse(el.value);
+    el.value = JSON.stringify(parsed, null, 2);
+    setBanner(bannerId, "JSON formatted.", "ok");
+  } catch (e) {
+    setBanner(bannerId, `Cannot format as strict JSON (HuJSON comments/trailing commas may be present): ${e.message}`, "warn");
+  }
+}
+
+async function checkPolicy() {
+  const pol = document.getElementById("policyCheckInput").value;
+  const result = document.getElementById("policyCheckResult");
+  result.hidden = true;
+  if (!pol.trim()) {
+    setBanner("policyCheckBanner", "Enter a policy document to validate.", "warn");
+    return;
+  }
+  try {
+    await fetchJSONMethod("/policy/check", "POST", { policy: pol });
+    setBanner("policyCheckBanner", "Valid — policy compiles cleanly against live users and machines.", "ok");
+  } catch (e) {
+    setBanner("policyCheckBanner", `Invalid policy: ${e.message}`, "err");
+  }
+}
+
+async function savePolicy() {
+  const pol = document.getElementById("policyCheckInput").value;
+  if (!pol.trim()) {
+    setBanner("policyCheckBanner", "Enter a policy document before saving.", "warn");
+    return;
+  }
+  const ok = await confirmModal({
+    title: "Save and apply access controls?",
+    message: "The server validates the policy, persists it to the database, and reloads live ACL evaluation for all connected machines.",
+    confirmLabel: "Save & apply",
+  });
+  if (!ok) return;
+  try {
+    await fetchJSONMethod("/policy", "PUT", { policy: pol });
+    setBanner("policyCheckBanner", "Policy saved and applied to live control plane.", "ok");
+    toast("Access controls updated", "ok");
+    loadPolicy();
+  } catch (e) {
+    setBanner("policyCheckBanner", `Save failed: ${e.message}`, "err");
+    toast(e.message, "err");
+  }
+}
+
+// ---------- DERP Relays ----------
+function renderDERPRegions(derpMap) {
+  const grid = document.getElementById("derpRegionsGrid");
+  if (!grid) return;
+  const regionsObj = derpMap?.Regions || derpMap?.regions || {};
+  const regions = Object.values(regionsObj);
+  if (!regions.length) {
+    grid.innerHTML = "";
+    return;
+  }
+  grid.innerHTML = regions
+    .map((r) => {
+      const nodes = (r.Nodes || r.nodes || [])
+        .map(
+          (n) => `<div class="region-node">
+            <div class="region-node-name mono">${esc(n.Name || n.name || "node")}</div>
+            <div class="region-node-host mono">${esc(n.HostName || n.hostName || n.IPv4 || n.IPv6 || "—")}${n.DERPPort ? `:${esc(n.DERPPort)}` : ""}</div>
+          </div>`,
+        )
+        .join("");
+      return `<div class="region-card">
+        <div class="region-head">
+          <div class="region-title">${esc(r.RegionName || r.regionName || `Region ${r.RegionID || r.regionID}`)}</div>
+          <span class="pill pill-neutral mono">#${esc(r.RegionID ?? r.regionID)} ${esc(r.RegionCode || r.regionCode || "")}</span>
+        </div>
+        ${nodes || '<div class="dim" style="font-size:12px">No relay nodes</div>'}
+      </div>`;
+    })
+    .join("");
+}
+
 async function loadDERP() {
   try {
     const d = await fetchJSON("/derp");
     document.getElementById("derpBody").textContent = JSON.stringify(d, null, 2);
     const draft = document.getElementById("derpInput");
-    if (draft && !draft.value) draft.value = JSON.stringify(d.derpMap, null, 2);
+    if (draft && !draft.value && d.derpMap) draft.value = JSON.stringify(d.derpMap, null, 2);
+    renderDERPRegions(d.derpMap);
     const st = document.getElementById("derpStatus");
     const ok = d.stealth_satisfied;
-    st.innerHTML = `<span class="pill ${ok ? "ok" : "err"}">${ok ? "stealth satisfied" : "stealth NOT satisfied — DERP fail-closed"}</span>
-      <span class="pill ${d.shouldIncludeDERP ? "ok" : "warn"}">shouldIncludeDERP: ${d.shouldIncludeDERP}</span>`;
+    st.innerHTML = [
+      `<span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="pill-dot"></span>${ok ? "Stealth satisfied" : "Stealth NOT satisfied — DERP fail-closed"}</span>`,
+      `<span class="pill ${d.shouldIncludeDERP ? "pill-ok" : "pill-warn"}">shouldIncludeDERP: ${esc(d.shouldIncludeDERP)}</span>`,
+      `<span class="pill ${d.runtime ? "pill-blue" : "pill-neutral"}">${d.runtime ? "Source: Runtime override" : "Source: Config / file"}</span>`,
+      d.xray?.security ? `<span class="pill pill-neutral mono">XRay: ${esc(d.xray.security)}</span>` : "",
+    ]
+      .filter(Boolean)
+      .join("");
   } catch (e) {
     document.getElementById("derpBody").textContent = e.message;
   }
 }
-// applyDERP POSTs the edited DERP map to the live server. The map
-// replaces the whole relay setup at runtime (no derp.yaml edit, no
-// restart); clients pick it up on their next map response.
+
 async function applyDERP() {
   const txt = document.getElementById("derpInput").value;
   const result = document.getElementById("derpResult");
+  result.hidden = true;
   let parsed;
   try {
     parsed = JSON.parse(txt);
   } catch (e) {
-    result.textContent = "Invalid JSON: " + e.message;
+    setBanner("derpBanner", `Invalid JSON: ${e.message}`, "err");
     return;
   }
   try {
     const d = await fetchJSONMethod("/derp", "POST", { derpMap: parsed });
-    result.textContent = "DERP map applied.\n\n" + JSON.stringify(d, null, 2);
+    setBanner("derpBanner", "Runtime DERP map applied and broadcast to connected machines.", "ok");
+    result.textContent = JSON.stringify(d, null, 2);
+    result.hidden = false;
+    toast("DERP map applied", "ok");
     loadDERP();
   } catch (e) {
-    result.textContent = "Apply failed: " + e.message;
+    setBanner("derpBanner", `Apply failed: ${e.message}`, "err");
+    toast(e.message, "err");
   }
 }
+
+// ---------- VLESS ----------
+function renderVlessSummary(d) {
+  const box = document.getElementById("vlessSummary");
+  if (!box) return;
+  const uri = d.uri || d.endpoint?.uri || "";
+  const cfg = d.config || d.endpoint || {};
+  box.hidden = false;
+  box.innerHTML = `
+    <div class="vless-kv-grid">
+      <div class="kv-item"><span class="kv-label">Node ID</span><span class="kv-val mono">${esc(d.nodeID || "—")}</span></div>
+      <div class="kv-item"><span class="kv-label">Address</span><span class="kv-val mono">${esc(d.address || cfg.address || cfg.Address || "—")}</span></div>
+      <div class="kv-item"><span class="kv-label">Port</span><span class="kv-val mono">${esc(d.port ?? cfg.port ?? cfg.Port ?? "—")}</span></div>
+      <div class="kv-item"><span class="kv-label">Security</span><span class="kv-val"><span class="pill pill-ok mono">${esc(cfg.security || cfg.Security || "reality_xtls")}</span></span></div>
+      <div class="kv-item"><span class="kv-label">UUID</span><span class="kv-val mono">${esc(d.uuid || cfg.uuid || cfg.ID || "—")}</span></div>
+      ${cfg.Dest || cfg.dest ? `<div class="kv-item"><span class="kv-label">Reality Dest</span><span class="kv-val mono">${esc(cfg.Dest || cfg.dest)}</span></div>` : ""}
+    </div>
+    ${
+      uri
+        ? `<div class="uri-box">
+            <span class="uri-text" title="${esc(uri)}">${esc(uri)}</span>
+            <button type="button" class="btn btn-sm" data-copy="${esc(uri)}">Copy URI</button>
+          </div>`
+        : ""
+    }
+  `;
+
+  // Pre-fill override inputs cleanly for convenience
+  const addrInput = document.getElementById("vlessAddress");
+  const portInput = document.getElementById("vlessPort");
+  const secSelect = document.getElementById("vlessSecurity");
+  if (addrInput && (d.address || cfg.Address)) addrInput.value = d.address || cfg.Address;
+  if (portInput && (d.port || cfg.Port)) portInput.value = String(d.port ?? cfg.Port);
+  if (secSelect && (cfg.Security || cfg.security)) secSelect.value = cfg.Security || cfg.security;
+}
+
 async function loadVLESS() {
   const id = document.getElementById("vlessId").value.trim();
-  if (!id) return;
+  if (!id) {
+    toast("Select a machine or enter a node ID", "info");
+    return;
+  }
+  const sel = document.getElementById("vlessNodeSelect");
+  if (sel) sel.value = id;
   try {
-    const d = await fetchJSON("/vless/" + encodeURIComponent(id));
-    document.getElementById("vlessBody").textContent = JSON.stringify(d, null, 2) + "\n\nURI: " + (d.uri || "");
+    const d = await fetchJSON(`/vless/${encodeURIComponent(id)}`);
+    renderVlessSummary(d);
+    document.getElementById("vlessBody").textContent = JSON.stringify(d, null, 2);
   } catch (e) {
+    document.getElementById("vlessSummary").hidden = true;
     document.getElementById("vlessBody").textContent = e.message;
   }
 }
-// applyVLESS POSTs per-node VLESS endpoint settings (address, port,
-// security variant). Settings are validated against the transport
-// rules server-side; the response carries the derived endpoint and
-// its reusable vless:// URI.
+
 async function applyVLESS() {
   const id = document.getElementById("vlessId").value.trim();
   const result = document.getElementById("vlessResult");
+  result.hidden = true;
   if (!id) {
-    result.textContent = "Enter a node ID first.";
+    setBanner("vlessBanner", "Enter a node ID first.", "warn");
     return;
   }
   const port = parseInt(document.getElementById("vlessPort").value, 10);
@@ -256,275 +1275,407 @@ async function applyVLESS() {
     security: document.getElementById("vlessSecurity").value,
   };
   try {
-    const d = await fetchJSONMethod("/vless/" + encodeURIComponent(id), "POST", body);
-    result.textContent = JSON.stringify(d, null, 2) + "\n\nURI: " + (d.endpoint?.uri || "");
+    const d = await fetchJSONMethod(`/vless/${encodeURIComponent(id)}`, "POST", body);
+    setBanner("vlessBanner", "VLESS endpoint override applied.", "ok");
+    result.textContent = JSON.stringify(d, null, 2);
+    result.hidden = false;
+    toast("VLESS override applied", "ok");
     loadVLESS();
+    loadNodes();
   } catch (e) {
-    result.textContent = "Apply failed: " + e.message;
+    setBanner("vlessBanner", `Apply failed: ${e.message}`, "err");
+    toast(e.message, "err");
   }
 }
-// clearVLESS clears a per-node VLESS endpoint override
-// (POST {"clear": true}): the override is removed from
-// the state store and the node's VLESS listener is
-// rebound to the config-derived endpoint.
+
 async function clearVLESS() {
   const id = document.getElementById("vlessId").value.trim();
   const result = document.getElementById("vlessResult");
+  result.hidden = true;
   if (!id) {
-    result.textContent = "Enter a node ID first.";
+    setBanner("vlessBanner", "Enter a node ID first.", "warn");
+    return;
+  }
+  const ok = await confirmModal({
+    title: `Clear VLESS override for node ${id}?`,
+    message: "The node's listener will rebind back to the config-derived endpoint.",
+    confirmLabel: "Clear override",
+  });
+  if (!ok) return;
+  try {
+    const d = await fetchJSONMethod(`/vless/${encodeURIComponent(id)}`, "POST", { clear: true });
+    setBanner("vlessBanner", "Override cleared — reverted to config-derived endpoint.", "ok");
+    result.textContent = JSON.stringify(d, null, 2);
+    result.hidden = false;
+    toast("VLESS override cleared", "ok");
+    loadVLESS();
+    loadNodes();
+  } catch (e) {
+    setBanner("vlessBanner", `Clear failed: ${e.message}`, "err");
+    toast(e.message, "err");
+  }
+}
+
+// ---------- Auth Sessions ----------
+async function authStatus() {
+  const id = document.getElementById("authId").value.trim();
+  const summary = document.getElementById("authSummary");
+  if (!id) {
+    toast("Enter an auth ID (hskey-authreq-…)", "info");
     return;
   }
   try {
-    const d = await fetchJSONMethod("/vless/" + encodeURIComponent(id), "POST", { clear: true });
-    result.textContent = JSON.stringify(d, null, 2);
-    loadVLESS();
-  } catch (e) {
-    result.textContent = "Clear failed: " + e.message;
-  }
-}
-async function loadElection() {
-  try {
-    const d = await fetchJSON("/election");
-    const rows = [
-      ["Mode", d.mode || "(none)"],
-      ["Primary node", d.has_primary ? String(d.primary_node) : "(not elected)"],
-      ["XRay enabled", d.xray_enabled ? "yes" : "no"],
-    ];
-    document.getElementById("electionBody").innerHTML = rows
-      .map((r) => `<tr><td class="mono">${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`)
+    const d = await fetchJSON(`/auth/${encodeURIComponent(id)}`);
+    summary.hidden = false;
+    summary.innerHTML = [
+      `<span class="pill ${d.pending ? "pill-warn" : "pill-neutral"}">${d.pending ? "Pending" : "Completed"}</span>`,
+      d.sshCheck ? '<span class="pill pill-blue">SSH-check session</span>' : "",
+      d.registration ? '<span class="pill pill-warn">Registration session (use node auth URL)</span>' : "",
+    ]
+      .filter(Boolean)
       .join("");
-    // Mode toggle: auto (any node may become coordinator)
-    // or manual (fixed primary). The active mode is
-    // disabled; "Set primary (manual)" only appears once
-    // manual mode is active.
-    const actions = document.getElementById("electionActions");
-    const manual = d.mode === "manual";
-    const modeHtml =
-      `<button onclick="setElectionMode('auto')"${manual ? " disabled" : ""}>Auto</button>` +
-      `<button onclick="setElectionMode('manual')"${manual ? "" : " disabled"}>Manual</button>`;
-    if (manual) {
-      actions.innerHTML =
-        modeHtml + `<button onclick="setElectionPrimary()">Set primary (manual)</button>`;
-    } else {
-      actions.innerHTML =
-        modeHtml +
-        '<span class="dim">Auto-election is active — any node may become coordinator.</span>';
-    }
-  } catch (e) {
-    document.getElementById("electionBody").innerHTML =
-      '<tr><td colspan="2" class="dim">' + esc(e.message) + "</td></tr>";
-  }
-}
-// setElectionMode switches the coordinator election mode.
-// Switching to manual fixes a primary coordinator, so the
-// node ID is asked for in the same step — manual mode
-// never sits without a primary. Switching to auto clears
-// any fixed primary.
-async function setElectionMode(mode) {
-  const body = { mode: mode };
-  if (mode === "manual") {
-    const id = prompt("Enter node ID to set as primary coordinator (e.g. 1):");
-    if (id === null) return;
-    const nodeID = parseInt(id, 10);
-    if (Number.isNaN(nodeID) || nodeID <= 0) {
-      alert("Invalid node ID.");
-      return;
-    }
-    body.node_id = nodeID;
-  }
-  try {
-    await fetchJSONMethod("/election", "POST", body);
-    alert("Election mode set to " + mode + ".");
-    loadElection();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function setElectionPrimary() {
-  const id = prompt("Enter node ID to set as primary coordinator (e.g. 1):");
-  if (!id) return;
-  try {
-    await fetchJSONMethod("/election", "POST", { mode: "manual", node_id: parseInt(id, 10) });
-    alert("Primary set successfully.");
-    loadElection();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function loadHealth() {
-  try {
-    const d = await fetchJSON("/health");
-    document.getElementById("healthBody").textContent = JSON.stringify(d, null, 2);
-  } catch (e) {
-    document.getElementById("healthBody").textContent = e.message;
-  }
-}
-async function nodeExpire(id, hostname) {
-  const v = prompt(`Expiry for node ${hostname || id} (RFC3339 timestamp, or "never"):`);
-  if (v === null || v.trim() === "") return;
-  try {
-    await fetchJSONMethod("/nodes/" + encodeURIComponent(id) + "/expire", "POST", { expiry: v.trim() });
-    alert("Node expiry updated.");
-    loadNodes();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function nodeRename(id, hostname) {
-  const v = prompt(`New name for node ${hostname || id}:`);
-  if (v === null || v.trim() === "") return;
-  try {
-    await fetchJSONMethod("/nodes/" + encodeURIComponent(id) + "/rename", "POST", { name: v.trim() });
-    alert("Node renamed.");
-    loadNodes();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function nodeTags(id) {
-  const v = prompt(`Tags for node ${id} (comma-separated, e.g. tag:server,tag:db):`);
-  if (v === null || v.trim() === "") return;
-  const tags = v.split(",").map((t) => t.trim()).filter((t) => t);
-  if (tags.length === 0) return;
-  try {
-    await fetchJSONMethod("/nodes/" + encodeURIComponent(id) + "/tags", "POST", { tags });
-    alert("Node tags set.");
-    loadNodes();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function nodeRoutes(id) {
-  const v = prompt(`Approved routes for node ${id} (comma-separated, e.g. 10.0.0.0/24,192.168.0.0/16):`);
-  if (v === null || v.trim() === "") return;
-  const routes = v.split(",").map((t) => t.trim()).filter((t) => t);
-  if (routes.length === 0) return;
-  try {
-    await fetchJSONMethod("/nodes/" + encodeURIComponent(id) + "/routes", "POST", { routes });
-    alert("Approved routes updated.");
-    loadNodes();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function keyExpire(id) {
-  if (!confirm(`Expire pre-auth key ${id}?`)) return;
-  try {
-    await fetchJSONMethod("/preauthkeys/" + encodeURIComponent(id) + "/expire", "POST", {});
-    loadKeys();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function keyDelete(id) {
-  if (!confirm(`Delete pre-auth key ${id}? This cannot be undone.`)) return;
-  try {
-    await fetchJSONMethod("/preauthkeys/" + encodeURIComponent(id), "DELETE");
-    loadKeys();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function loadAPIKeys() {
-  try {
-    const d = await fetchJSON("/apikeys");
-    document.getElementById("apiKeysBody").innerHTML =
-      (d.apiKeys || [])
-        .map(
-          (k) => `<tr>
-      <td class="mono">${esc(k.id)}</td><td class="mono">${esc(k.prefix)}</td><td class="mono">${esc(k.userID ?? "")}</td>
-      <td class="mono">${esc(k.createdAt || "")}</td><td class="mono">${esc(k.expiration || "never")}</td>
-      <td class="actions">
-        <button onclick="apiKeyExpire('${esc(k.id)}')">Expire</button>
-        <button onclick="apiKeyDelete('${esc(k.id)}')">Delete</button>
-      </td>
-    </tr>`,
-        )
-        .join("") || '<tr><td colspan="6" class="dim" style="text-align:center;padding:30px">No API keys</td></tr>';
-  } catch (e) {
-    document.getElementById("apiKeysBody").innerHTML = '<tr><td colspan="6" class="dim">' + esc(e.message) + "</td></tr>";
-  }
-}
-async function createAPIKey() {
-  const v = prompt("Expiration for the new API key (RFC3339 timestamp, or leave empty for never):", "");
-  if (v === null) return;
-  try {
-    const d = await fetchJSONMethod("/apikeys", "POST", v.trim() ? { expiry: v.trim() } : {});
-    alert("API key created (shown once — copy it now):\n\n" + (d.key || "(no key returned)"));
-    loadAPIKeys();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function apiKeyExpire(id) {
-  if (!confirm(`Expire API key ${id}?`)) return;
-  try {
-    await fetchJSONMethod("/apikeys/" + encodeURIComponent(id) + "/expire", "POST", {});
-    loadAPIKeys();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function apiKeyDelete(id) {
-  if (!confirm(`Delete API key ${id}? This cannot be undone.`)) return;
-  try {
-    await fetchJSONMethod("/apikeys/" + encodeURIComponent(id), "DELETE");
-    loadAPIKeys();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function authStatus() {
-  const id = document.getElementById("authId").value.trim();
-  if (!id) return;
-  try {
-    const d = await fetchJSON("/auth/" + encodeURIComponent(id));
     document.getElementById("authBody").textContent = JSON.stringify(d, null, 2);
   } catch (e) {
+    summary.hidden = true;
     document.getElementById("authBody").textContent = e.message;
   }
 }
+
 async function authDecide(approve) {
   const id = document.getElementById("authId").value.trim();
-  if (!id) return;
-  try {
-    await fetchJSONMethod("/auth/" + encodeURIComponent(id) + (approve ? "/approve" : "/reject"), "POST", {});
-    alert("Auth request " + (approve ? "approved" : "rejected") + ".");
-    authStatus();
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function authApprove() {
-  authDecide(true);
-}
-async function authReject() {
-  authDecide(false);
-}
-async function checkPolicy() {
-  const pol = document.getElementById("policyCheckInput").value;
-  const result = document.getElementById("policyCheckResult");
-  if (!pol.trim()) {
-    result.textContent = "Enter a policy to validate.";
+  if (!id) {
+    toast("Enter an auth ID first", "info");
     return;
   }
+  const ok = await confirmModal({
+    title: `${approve ? "Approve" : "Reject"} auth session?`,
+    message: `Send an ${approve ? "accepting" : "rejecting"} verdict for ${id}.`,
+    confirmLabel: approve ? "Approve" : "Reject",
+    danger: !approve,
+  });
+  if (!ok) return;
   try {
-    await fetchJSONMethod("/policy/check", "POST", { policy: pol });
-    result.textContent = "OK — policy is valid against the live users and nodes.";
+    await fetchJSONMethod(`/auth/${encodeURIComponent(id)}${approve ? "/approve" : "/reject"}`, "POST", {});
+    toast(`Auth request ${approve ? "approved" : "rejected"}`, "ok");
+    authStatus();
   } catch (e) {
-    result.textContent = "Invalid policy: " + e.message;
+    toast(e.message, "err");
   }
 }
-setInterval(() => {
-  const el = document.getElementById("clock");
-  if (el) el.textContent = new Date().toLocaleTimeString();
-}, 1000);
-const c = document.getElementById("clock");
-if (c) c.textContent = new Date().toLocaleTimeString();
-// Boot: fresh servers open the setup wizard; configured servers need a
-// login (session cookie) or API key. fetchJSON redirects to auth.html on
-// 401, so land there directly when setup is pending.
+
+// ---------- Election ----------
+async function loadElection() {
+  try {
+    const d = await fetchJSON("/election");
+    const manual = d.mode === "manual";
+    const rows = [
+      ["Mode", `<span class="pill ${manual ? "pill-blue" : "pill-ok"}">${esc(d.mode || "(none)")}</span>`],
+      [
+        "Primary node",
+        d.has_primary ? `<span class="mono">Node #${esc(d.primary_node)}</span>` : '<span class="dim">(not elected)</span>',
+      ],
+      [
+        "XRay enabled",
+        d.xray_enabled ? '<span class="pill pill-ok">Enabled</span>' : '<span class="pill pill-neutral">Disabled</span>',
+      ],
+    ];
+    document.getElementById("electionBody").innerHTML = rows
+      .map((r) => `<tr><td class="mono" style="width:220px">${esc(r[0])}</td><td>${r[1]}</td></tr>`)
+      .join("");
+
+    const actions = document.getElementById("electionActions");
+    actions.innerHTML = `
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <div class="segmented" role="group" aria-label="Election mode">
+          <button type="button" data-action="election-mode" data-mode="auto" class="${!manual ? "is-active" : ""}"${!manual ? " disabled" : ""}>Auto</button>
+          <button type="button" data-action="election-mode" data-mode="manual" class="${manual ? "is-active" : ""}"${manual ? " disabled" : ""}>Manual</button>
+        </div>
+        <span class="dim" style="font-size:13px">
+          ${manual ? "Manual mode is active — coordinator stays pinned to the selected primary." : "Auto-election is active — any healthy node may become coordinator."}
+        </span>
+      </div>
+      ${manual ? '<button type="button" class="btn btn-sm" data-action="election-primary">Change primary node</button>' : ""}
+    `;
+  } catch (e) {
+    document.getElementById("electionBody").innerHTML = emptyRow(2, "Failed to load election state", e.message);
+  }
+}
+
+async function openElectionPrimaryModal(switchToManual = false) {
+  const nodeOpts = state.nodes
+    .map((n) => `<option value="${esc(n.id)}">${esc(n.hostname || n.givenName || "node-" + n.id)} (ID ${esc(n.id)})</option>`)
+    .join("");
+  await openModal({
+    title: switchToManual ? "Switch to manual coordinator" : "Set primary coordinator",
+    bodyHTML: `
+      <p>Choose the machine to pin as primary coordinator.</p>
+      ${
+        nodeOpts
+          ? `<label class="field">
+              <span class="field-label">Select machine</span>
+              <select id="modalPrimarySelect" class="input">${nodeOpts}</select>
+            </label>`
+          : ""
+      }
+      <label class="field">
+        <span class="field-label">Or enter Node ID</span>
+        <input id="modalPrimaryId" class="input mono" type="number" min="1" value="${esc(state.nodes[0]?.id || "")}" placeholder="e.g. 1" required />
+      </label>
+    `,
+    submitLabel: switchToManual ? "Set manual primary" : "Update primary",
+    onSubmit: async (bodyEl) => {
+      const id = parseInt(bodyEl.querySelector("#modalPrimaryId").value, 10);
+      if (Number.isNaN(id) || id <= 0) throw new Error("Enter a valid positive node ID.");
+      await fetchJSONMethod("/election", "POST", { mode: "manual", node_id: id });
+      toast(`Coordinator pinned to node #${id}`, "ok");
+      loadElection();
+      return true;
+    },
+  });
+}
+
+// ---------- Health ----------
+function updateHealthBadge(d, ok) {
+  const pill = document.getElementById("healthPill");
+  const label = document.getElementById("healthPillLabel");
+  if (!pill || !label) return;
+  pill.classList.remove("is-warn", "is-err");
+  if (!ok) {
+    pill.classList.add("is-err");
+    label.textContent = "Degraded";
+  } else if (d && d.stealth_satisfied === false) {
+    pill.classList.add("is-warn");
+    label.textContent = "Stealth check";
+  } else {
+    label.textContent = "Connected";
+  }
+}
+
+async function loadHealth(silent = false) {
+  try {
+    const d = await fetchJSON("/health");
+    state.health = d;
+    const pass = d.status === "pass";
+    updateHealthBadge(d, pass);
+
+    const setKpi = (id, text, cls) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = text;
+      el.className = "kpi-value" + (cls ? ` ${cls}` : "");
+    };
+    setKpi("healthOverall", pass ? "Passing" : String(d.status || "Fail"), pass ? "is-ok" : "is-err");
+    setKpi(
+      "healthStealth",
+      d.stealth_satisfied ? "Satisfied" : "Fail-closed",
+      d.stealth_satisfied ? "is-ok" : "is-warn",
+    );
+    setKpi(
+      "healthXray",
+      d.xray?.enabled ? d.xray.security || "Enabled" : "Disabled",
+      d.xray?.enabled ? "is-ok" : "",
+    );
+    const regions = Object.keys(d.derp?.Regions || d.derp?.regions || {}).length;
+    setKpi("healthDerpCount", String(regions), "");
+
+    document.getElementById("healthBody").textContent = JSON.stringify(d, null, 2);
+  } catch (e) {
+    updateHealthBadge(null, false);
+    if (!silent) {
+      document.getElementById("healthBody").textContent = e.message;
+    }
+  }
+}
+
+// ---------- Wire Events ----------
+function wireEvents() {
+  // Header controls
+  document.getElementById("brandLink")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    setTab("nodes");
+  });
+  document.getElementById("healthPill")?.addEventListener("click", () => setTab("health"));
+  document.getElementById("themeToggle")?.addEventListener("click", toggleTheme);
+  document.getElementById("apiKeyBtn")?.addEventListener("click", () => openAPIKeyModal());
+
+  // Account dropdown
+  const acctBtn = document.getElementById("accountMenuBtn");
+  const acctMenu = document.getElementById("accountMenu");
+  acctBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const opening = acctMenu.hidden;
+    closeAllMenus();
+    acctMenu.hidden = !opening;
+    acctBtn.setAttribute("aria-expanded", String(opening));
+  });
+  document.getElementById("menuPasswordBtn")?.addEventListener("click", () => {
+    closeAllMenus();
+    openChangePasswordModal();
+  });
+  document.getElementById("menuApiKeyBtn")?.addEventListener("click", () => {
+    closeAllMenus();
+    openAPIKeyModal();
+  });
+  document.getElementById("menuLogoutBtn")?.addEventListener("click", () => {
+    closeAllMenus();
+    logout();
+  });
+
+  // Tabs
+  document.querySelectorAll(".tabs .tab").forEach((btn) => {
+    btn.addEventListener("click", () => setTab(btn.dataset.tab));
+  });
+
+  // Toolbar / action buttons
+  document.getElementById("refreshNodesBtn")?.addEventListener("click", loadNodes);
+  document.getElementById("nodesSearch")?.addEventListener("input", renderNodes);
+
+  document.getElementById("refreshUsersBtn")?.addEventListener("click", () => loadUsers());
+  document.getElementById("createUserBtn")?.addEventListener("click", openCreateUserModal);
+  document.getElementById("usersSearch")?.addEventListener("input", renderUsers);
+
+  document.getElementById("refreshKeysBtn")?.addEventListener("click", loadKeys);
+  document.getElementById("createKeyBtn")?.addEventListener("click", openCreateKeyModal);
+  document.getElementById("keysSearch")?.addEventListener("input", renderKeys);
+
+  document.getElementById("refreshApiKeysBtn")?.addEventListener("click", loadAPIKeys);
+  document.getElementById("createApiKeyBtn")?.addEventListener("click", openCreateAPIKeyModal);
+
+  document.getElementById("refreshPolicyBtn")?.addEventListener("click", loadPolicy);
+  document.getElementById("formatPolicyBtn")?.addEventListener("click", () =>
+    formatTextareaJSON("policyCheckInput", "policyCheckBanner"),
+  );
+  document.getElementById("checkPolicyBtn")?.addEventListener("click", checkPolicy);
+  document.getElementById("savePolicyBtn")?.addEventListener("click", savePolicy);
+
+  document.getElementById("refreshDerpBtn")?.addEventListener("click", loadDERP);
+  document.getElementById("formatDerpBtn")?.addEventListener("click", () =>
+    formatTextareaJSON("derpInput", "derpBanner"),
+  );
+  document.getElementById("applyDerpBtn")?.addEventListener("click", applyDERP);
+
+  document.getElementById("fetchVlessBtn")?.addEventListener("click", loadVLESS);
+  document.getElementById("applyVlessBtn")?.addEventListener("click", applyVLESS);
+  document.getElementById("clearVlessBtn")?.addEventListener("click", clearVLESS);
+  document.getElementById("vlessNodeSelect")?.addEventListener("change", (e) => {
+    if (e.target.value) {
+      document.getElementById("vlessId").value = e.target.value;
+      loadVLESS();
+    }
+  });
+
+  document.getElementById("authStatusBtn")?.addEventListener("click", authStatus);
+  document.getElementById("authApproveBtn")?.addEventListener("click", () => authDecide(true));
+  document.getElementById("authRejectBtn")?.addEventListener("click", () => authDecide(false));
+
+  document.getElementById("refreshElectionBtn")?.addEventListener("click", loadElection);
+
+  document.getElementById("refreshHealthBtn")?.addEventListener("click", () => loadHealth());
+  document.getElementById("copyHealthBtn")?.addEventListener("click", (e) => {
+    copyText(document.getElementById("healthBody")?.textContent || "", e.currentTarget);
+  });
+
+  // Sync primary select -> input inside election modal
+  document.addEventListener("change", (e) => {
+    if (e.target.id === "modalPrimarySelect") {
+      const inp = document.getElementById("modalPrimaryId");
+      if (inp) inp.value = e.target.value;
+    }
+  });
+
+  // Global click delegation for copy buttons & dynamic row actions
+  document.addEventListener("click", (e) => {
+    const copyEl = e.target.closest("[data-copy]");
+    if (copyEl) {
+      e.stopPropagation();
+      copyText(copyEl.dataset.copy, copyEl);
+      return;
+    }
+
+    const actEl = e.target.closest("[data-action]");
+    if (!actEl) {
+      closeAllMenus();
+      return;
+    }
+
+    const action = actEl.dataset.action;
+    if (action === "toggle-row-menu") {
+      e.stopPropagation();
+      const menu = actEl.nextElementSibling;
+      const opening = menu.hidden;
+      closeAllMenus();
+      menu.hidden = !opening;
+      actEl.setAttribute("aria-expanded", String(opening));
+      return;
+    }
+
+    closeAllMenus();
+    const id = actEl.dataset.id;
+    const name = actEl.dataset.name;
+
+    if (action === "node-vless") {
+      document.getElementById("vlessId").value = id;
+      setTab("vless");
+      loadVLESS();
+    } else if (action === "node-expire") {
+      openNodeExpireModal(id, name, actEl.dataset.expiry);
+    } else if (action === "node-rename") {
+      openNodeRenameModal(id, name);
+    } else if (action === "node-tags") {
+      openNodeTagsModal(id, actEl.dataset.tags);
+    } else if (action === "node-routes") {
+      openNodeRoutesModal(id);
+    } else if (action === "node-delete") {
+      deleteNode(id, name);
+    } else if (action === "key-expire") {
+      keyExpire(id);
+    } else if (action === "key-delete") {
+      keyDelete(id);
+    } else if (action === "apikey-expire") {
+      apiKeyExpire(id);
+    } else if (action === "apikey-delete") {
+      apiKeyDelete(id);
+    } else if (action === "election-mode") {
+      const mode = actEl.dataset.mode;
+      if (mode === "manual") {
+        openElectionPrimaryModal(true);
+      } else {
+        fetchJSONMethod("/election", "POST", { mode: "auto" })
+          .then(() => {
+            toast("Election mode set to auto", "ok");
+            loadElection();
+          })
+          .catch((err) => toast(err.message, "err"));
+      }
+    } else if (action === "election-primary") {
+      openElectionPrimaryModal(false);
+    }
+  });
+
+  window.addEventListener("hashchange", () => {
+    const hashTab = location.hash.replace("#", "");
+    if (VALID_TABS.has(hashTab) && hashTab !== state.activeTab) {
+      setTab(hashTab, false);
+    }
+  });
+}
+
+// ---------- Clock ----------
+function startClock() {
+  const tick = () => {
+    const el = document.getElementById("clock");
+    if (el) el.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  };
+  tick();
+  setInterval(tick, 15000);
+}
+
+// ---------- Boot ----------
 (async function boot() {
+  wireEvents();
+  updateKeyIndicator();
+  startClock();
+
   try {
     const r = await fetch(apiBase() + "/setup/status");
     if (r.ok) {
@@ -535,7 +1686,10 @@ if (c) c.textContent = new Date().toLocaleTimeString();
       }
     }
   } catch (e) {
-    // Status endpoint unreachable — fall through to the legacy flow.
+    // Status endpoint unreachable — proceed with normal boot.
   }
-  loadNodes();
+
+  const initialTab = location.hash.replace("#", "");
+  await Promise.allSettled([loadUsers(true), loadHealth(true)]);
+  setTab(VALID_TABS.has(initialTab) ? initialTab : "nodes", false);
 })();
