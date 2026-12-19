@@ -58,9 +58,9 @@ func TestDockerfileProduction(t *testing.T) {
 	assert.Contains(t, text, "stscale", "Dockerfile must build stscale binary")
 	assert.Contains(t, text, "ln -sf", "Dockerfile must create stealthscale symlink for compat")
 	assert.Contains(t, text, "HEALTHCHECK", "Dockerfile must have HEALTHCHECK with stscale health")
+	assert.Contains(t, text, "443/tcp", "Dockerfile must expose the shared VLESS+Reality port 443")
 	assert.Contains(t, text, "8080", "Dockerfile must expose 8080")
 	assert.Contains(t, text, "9090", "Dockerfile must expose 9090")
-	assert.Contains(t, text, "10001", "Dockerfile must expose VLESS range 10001-10100")
 	assert.Contains(t, text, "VOLUME", "Dockerfile must declare VOLUME for /var/lib/stealthscale")
 	assert.Contains(t, text, "/var/lib/stealthscale", "Dockerfile must handle persistent state")
 }
@@ -73,7 +73,7 @@ func TestDockerfileIntegrationCompat(t *testing.T) {
 	text := string(data)
 	assert.Contains(t, text, "/usr/local/bin/stscale")
 	assert.Contains(t, text, "stealthscale", "must keep symlink for legacy integration tests")
-	assert.Contains(t, text, "10001", "must expose VLESS range")
+	assert.Contains(t, text, "443/tcp", "must expose the shared VLESS+Reality port")
 	assert.Contains(t, text, "HEALTHCHECK")
 	assert.Contains(t, text, "VOLUME")
 }
@@ -84,7 +84,7 @@ func TestDockerfileIntegrationCICompat(t *testing.T) {
 	require.NoError(t, err)
 	text := string(data)
 	assert.Contains(t, text, "/usr/local/bin/stscale")
-	assert.Contains(t, text, "10001")
+	assert.Contains(t, text, "443/tcp")
 }
 
 // TestDockerConfigEnvPrefix ensures the config loader uses STEALTHSCALE_ prefix and
@@ -171,7 +171,7 @@ func TestDockerComposeExample(t *testing.T) {
 	data, err := os.ReadFile("../docs/setup/install/container.md")
 	require.NoError(t, err)
 	text := string(data)
-	assert.Contains(t, text, "10001-10100", "container docs must expose VLESS range")
+	assert.Contains(t, text, "443:443", "container docs must expose the shared VLESS+Reality port")
 	assert.Contains(t, text, "ghcr.io/tomiwebpro/stealthscale", "docs must reference ghcr")
 	assert.Contains(t, text, "/var/lib/stealthscale", "docs must document persistent volume")
 	// After alpha.4, the warning about kos disabled must be gone or updated to say enabled
@@ -201,8 +201,8 @@ func TestDockerVLESSDefaults(t *testing.T) {
 	require.NoError(t, err)
 	text := string(data)
 	assert.Contains(t, text, `viper.SetDefault("xray.listen_addr", "0.0.0.0")`)
-	assert.Contains(t, text, `viper.SetDefault("xray.listen_port", 10001)`)
-	assert.Contains(t, text, `viper.SetDefault("xray.max_listen_port", 10100)`)
+	assert.Contains(t, text, `viper.SetDefault("xray.listen_port", 443)`)
+	assert.Contains(t, text, `viper.SetDefault("xray.max_listen_port", 443)`)
 	assert.Contains(t, text, `viper.SetDefault("xray.security", "reality_xtls")`)
 	assert.Contains(t, text, `viper.SetDefault("xray.reality.dest", "www.cloudflare.com:443")`)
 }

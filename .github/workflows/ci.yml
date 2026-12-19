@@ -56,7 +56,7 @@ jobs:
           test -f Dockerfile || (echo "Dockerfile missing for docker compat" && exit 1)
           test -f Dockerfile.integration || (echo "Dockerfile.integration missing" && exit 1)
           grep -q "HEALTHCHECK" Dockerfile || (echo "Dockerfile HEALTHCHECK missing" && exit 1)
-          grep -q "10001" Dockerfile || (echo "Dockerfile VLESS range missing" && exit 1)
+          grep -q "443/tcp" Dockerfile || (echo "Dockerfile VLESS shared port missing" && exit 1)
           grep -q "/var/lib/stealthscale" Dockerfile || (echo "Dockerfile volume missing" && exit 1)
           grep -q 'binStealthScale.*=.*"stscale"' integration/hsic/hsic.go || (echo "hsic must use stscale binary for docker" && exit 1)
           grep -q "/usr/local/bin/stscale serve" integration/hsic/hsic.go || (echo "hsic entrypoint must use stscale" && exit 1)

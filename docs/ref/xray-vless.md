@@ -12,8 +12,8 @@ document is the reference for config, URI, and stealth-gated DERP fallback.
 xray:
   enabled: true
   listen_addr: 0.0.0.0
-  listen_port: 10001
-  max_listen_port: 10100
+  listen_port: 443
+  max_listen_port: 443
   security: reality_xtls   # VLESS+Reality via XTLS+uTLS (default, true Reality)
   cert_file: ""            # only for tls/xtls; empty for reality_xtls (uses dest)
   key_file: ""
@@ -52,7 +52,7 @@ Together, node traffic is not fingerprintable as Tailscale and not distinguishab
 
 ## Deterministic Per-Node Endpoints
 
-Every registered node gets its own VLESS listener on a deterministic port + UUID, keyed by the per-server secret (`xray.secret` / `.xray_secret`):
+Each registered node gets a deterministic UUID keyed by the per-server secret (`xray.secret` / `.xray_secret`). When `listen_port == max_listen_port` (the default, `443`) all nodes share a single Reality listener on that port and the node is selected by its VLESS UUID after the handshake. With a wider range, each node gets its own listener on a deterministic port derived from the secret — useful for development, but a non-standard port range is fingerprintable and should not be exposed in stealth deployments:
 
 ```go
 // with secret (production, HMAC-keyed, not enumerable)

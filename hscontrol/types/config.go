@@ -177,10 +177,13 @@ type XRayConfig struct {
 	// ListenAddr is the address the VLESS listeners bind to.
 	ListenAddr string
 
-	// BaseListenPort is the first port in the per-node allocation range.
+	// BaseListenPort is the first port in the VLESS allocation range.
+	// When BaseListenPort == MaxListenPort (the default, 443) every node
+	// shares one Reality listener on that port and the VLESS UUID selects
+	// the node after the handshake.
 	BaseListenPort int
 
-	// MaxListenPort is the last port in the per-node allocation range.
+	// MaxListenPort is the last port in the VLESS allocation range.
 	MaxListenPort int
 
 	// Security is the transport security mode:
@@ -795,8 +798,8 @@ func LoadConfig(path string, isFile bool) error {
 
 	viper.SetDefault("xray.enabled", true)
 	viper.SetDefault("xray.listen_addr", "0.0.0.0")
-	viper.SetDefault("xray.listen_port", 10001)
-	viper.SetDefault("xray.max_listen_port", 10100)
+	viper.SetDefault("xray.listen_port", 443)
+	viper.SetDefault("xray.max_listen_port", 443)
 	viper.SetDefault("xray.security", "reality_xtls")
 	viper.SetDefault("xray.timeout", "30s")
 	viper.SetDefault("xray.utls_fingerprint", "chrome")
@@ -1700,10 +1703,10 @@ func LoadServerConfig() (*Config, error) {
 				SpiderX:     viper.GetString("xray.reality.spider_x"),
 			},
 			Stealth: StealthConfig{
-				Enforce:       viper.GetBool("xray.stealth.enforce"),
+				Enforce:        viper.GetBool("xray.stealth.enforce"),
 				EnforceControl: viper.GetBool("xray.stealth.enforce_control"),
-				ProbeInterval: viper.GetDuration("xray.stealth.probe_interval"),
-				ProbeTimeout:  viper.GetDuration("xray.stealth.probe_timeout"),
+				ProbeInterval:  viper.GetDuration("xray.stealth.probe_interval"),
+				ProbeTimeout:   viper.GetDuration("xray.stealth.probe_timeout"),
 			},
 		},
 

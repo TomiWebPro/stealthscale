@@ -15,11 +15,13 @@ import (
 	"tailscale.com/types/key"
 )
 
-// StartXRayServer boots the VLESS transport listeners. When enabled, every
-// registered node gets a dedicated listener on a deterministic port,
-// authenticated by a deterministic UUID derived from the node ID. Clients
-// dial the VLESS endpoint and speak the Tailscale noise protocol over the
-// authenticated stream.
+// StartXRayServer boots the VLESS transport listeners. When enabled and
+// listen_port == max_listen_port, one shared listener binds that port (443 by
+// default) at startup and routes nodes by their deterministic VLESS UUID after
+// the Reality handshake. With a wider port range each registered node gets a
+// deterministic port (colliding ports share a listener). Clients dial the
+// VLESS endpoint and speak the Tailscale noise protocol over the authenticated
+// stream.
 //
 // [StealthScale.Serve] calls this internally; it is exported so tests can start
 // the transport without going through the full server startup.
@@ -31,6 +33,16 @@ func (h *StealthScale) StartXRayServer(ctx context.Context) error {
 	s, err := xray.NewServer(&h.cfg.XRay, h.serveVLESSConn)
 	if err != nil {
 		return fmt.Errorf("creating xray server: %w", err)
+	}
+
+	// The open shared endpoint also fronts the control plane behind the same
+	// TLS/Reality handshake: HTTP requests (discovery /key, WebUI/API) are
+	// dispatched to the regular router after the handshake, while VLESS
+	// connections continue to node routing.
+	s.SetHTTPHandler(h.HTTPHandler())
+
+	if err := s.EnsureSharedListener(ctx); err != nil {
+		return fmt.Errorf("starting shared xray listener: %w", err)
 	}
 	h.xrayServer = s
 

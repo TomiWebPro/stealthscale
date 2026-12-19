@@ -11,12 +11,13 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,9 +43,15 @@ var (
 		Help:      "total count of failed Reality handshakes",
 	}, []string{"dest", "sni", "reason"})
 
-	// listenerConfig binds every per-node VLESS
-	// listener (net.Listen cannot carry a context).
+	// listenerConfig binds every VLESS listener (net.Listen cannot carry a
+	// context).
 	listenerConfig net.ListenConfig
+
+	// errEndpointInUse is returned when a per-node override targets an
+	// endpoint already bound for another node. It is distinct from a TCP
+	// bind failure so EnsureNodeListener does not tear down the node's own
+	// listener before retrying.
+	errEndpointInUse = errors.New("endpoint already in use by another node")
 )
 
 // bufferedConn is a net.Conn whose reads go through a bufio.Reader, so
@@ -58,35 +65,67 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// Server serves VLESS connections for individual nodes. Each node gets its
-// own listener on a deterministic port, authenticated by a deterministic
-// UUID derived from the node ID. Once a connection passes the VLESS header
-// check, the raw stream is handed to the handler, which runs the Tailscale
-// noise protocol over it.
+// Server serves VLESS connections for individual nodes. Nodes whose effective
+// endpoint shares an address, port and security variant share a single TCP
+// listener; the deterministic UUID derived from the node ID selects the node
+// after the handshake. Once a connection passes the VLESS header check, the
+// raw stream is handed to the handler, which runs the Tailscale noise protocol
+// over it.
 type Server struct {
 	cfg           *types.XRayConfig
 	handler       func(net.Conn)
 	tlsConfig     *utls.Config
 	realityConfig *reality.Config
 
-	mu        sync.Mutex
-	listeners map[types.NodeID]*nodeListener
+	mu          sync.Mutex
+	listeners   map[types.NodeID]*nodeListener
+	shares      map[endpointKey]*listenerShare
+	httpHandler http.Handler
 }
 
-type nodeListener struct {
-	nodeID types.NodeID
-	// addr, port and security are the effective endpoint
-	// the listener serves: the per-node override when one
-	// is applied, the config-derived endpoint otherwise.
-	// They decide whether a new EnsureNodeListener call
-	// must rebind, and which security variant handleConn
-	// negotiates on this listener's connections.
+// endpointKey identifies one bound VLESS endpoint. Nodes whose
+// effective endpoints share an address, port and security
+// variant share a single TCP listener; the VLESS UUID after the
+// handshake selects the node.
+type endpointKey struct {
+	addr     string
+	port     int
+	security string
+}
+
+// listenerShare is one bound TCP listener serving one or more
+// nodes. Sharing lets multiple nodes share a single port (for
+// example :443 when listen_port and max_listen_port are equal)
+// instead of each node needing its own port.
+type listenerShare struct {
 	addr     string
 	port     int
 	security string
 	ln       net.Listener
 	cancel   context.CancelFunc
 	done     chan struct{}
+	nodes    map[types.NodeID]struct{}
+	// open is true for the shared config-derived endpoint. It must accept
+	// connections whose UUID is not yet attached to a registered node so a
+	// brand-new node can complete Noise registration over VLESS; approval
+	// still happens in the control plane (pre-auth key or interactive auth).
+	// An open share stays bound even with zero nodes so probes still receive
+	// the decoy handshake.
+	open bool
+}
+
+type nodeListener struct {
+	nodeID types.NodeID
+	// addr, port and security are the effective endpoint
+	// the node is bound to: the per-node override when one
+	// is applied, the config-derived endpoint otherwise.
+	// They decide whether a new EnsureNodeListener call
+	// must rebind, and which security variant handleConn
+	// negotiates on the shared listener's connections.
+	addr     string
+	port     int
+	security string
+	share    *listenerShare
 }
 
 // NewServer creates a VLESS server. handler is invoked with the
@@ -106,13 +145,10 @@ func NewServer(cfg *types.XRayConfig, handler func(net.Conn)) (*Server, error) {
 		cfg:       cfg,
 		handler:   handler,
 		listeners: make(map[types.NodeID]*nodeListener),
+		shares:    make(map[endpointKey]*listenerShare),
 	}
 
-	// Normalize alias
-	security := cfg.Security
-	if security == "reality" {
-		security = "reality_xtls"
-	}
+	security := normalizeListenerSecurity(cfg.Security)
 
 	switch security {
 	case "tls", "xtls":
@@ -160,6 +196,20 @@ func NewServer(cfg *types.XRayConfig, handler func(net.Conn)) (*Server, error) {
 	}
 
 	return s, nil
+}
+
+// normalizeListenerSecurity maps config/override security aliases to the
+// transport variant a listener serves. Empty means plain VLESS: NewServer only
+// configures TLS credentials for an explicit tls/xtls variant.
+func normalizeListenerSecurity(security string) string {
+	switch security {
+	case "", "none":
+		return "none"
+	case "reality":
+		return "reality_xtls"
+	default:
+		return security
+	}
 }
 
 func buildRealityConfig(cfg *types.XRayConfig) (*reality.Config, error) {
@@ -346,19 +396,12 @@ func parseDestHost(dest string) (string, error) {
 // NodeConfig returns the VLESS endpoint configuration for a node,
 // independent of whether a listener is currently running.
 func (s *Server) NodeConfig(nodeID types.NodeID) *VLESSConfig {
-	sec := s.cfg.Security
-	if sec == "" {
-		sec = "reality_xtls"
-	}
-	if sec == "reality" {
-		sec = "reality_xtls"
-	}
 	return &VLESSConfig{
 		ID:        NodeUUID(nodeID, s.cfg.Secret),
 		Network:   "tcp",
 		Address:   s.cfg.ListenAddr,
 		Port:      NodePort(nodeID, s.cfg.Secret, s.cfg.BaseListenPort, s.cfg.MaxListenPort),
-		Security:  sec,
+		Security:  normalizeListenerSecurity(s.cfg.Security),
 		Timeout:   s.cfg.Timeout,
 		Dest:      s.cfg.Reality.Dest,
 		FP:        s.cfg.UTLSFingerprint,
@@ -366,6 +409,47 @@ func (s *Server) NodeConfig(nodeID types.NodeID) *VLESSConfig {
 		ShortID:   s.cfg.Reality.ShortID,
 		SpiderX:   s.cfg.Reality.SpiderX,
 	}
+}
+
+// EnsureSharedListener binds the shared config-derived endpoint
+// (listen_addr:listen_port) when listen_port == max_listen_port. All
+// nodes share this single listener (e.g. :443) and are selected by
+// their VLESS UUID after the Reality handshake. Binding it at startup
+// also gives unauthenticated probes the decoy Reality handshake even
+// before the first node registers.
+func (s *Server) EnsureSharedListener(ctx context.Context) error {
+	if s.cfg.BaseListenPort != s.cfg.MaxListenPort {
+		return nil
+	}
+
+	key := endpointKey{
+		addr:     s.cfg.ListenAddr,
+		port:     s.cfg.BaseListenPort,
+		security: normalizeListenerSecurity(s.cfg.Security),
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.acquireShareLocked(ctx, key, true); err != nil {
+		return fmt.Errorf("listening on shared VLESS port %d: %w", key.port, err)
+	}
+
+	return nil
+}
+
+// SetHTTPHandler installs the control-plane HTTP handler served on the open
+// shared endpoint after the TLS handshake. A connection whose first bytes are
+// an HTTP request is handed to this handler; VLESS connections (whose first
+// byte is the VLESS version, 0x00) continue to node routing. This lets the
+// control plane share the same TLS front (for example the Reality listener on
+// :443) instead of exposing a separate plaintext port. It is not served on
+// exclusive per-node listeners or on plaintext (security "none") endpoints.
+func (s *Server) SetHTTPHandler(handler http.Handler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.httpHandler = handler
 }
 
 // EnsureNodeListener starts a listener for the node if one is not
@@ -393,152 +477,208 @@ func (s *Server) EnsureNodeListener(ctx context.Context, nodeID types.NodeID, ov
 		config = override
 	}
 
-	// The listener's security variant drives the
-	// handshake dispatch in handleConn. Derive it
-	// from the raw variant — the server's own
-	// security for the derived endpoint, the
-	// override's otherwise — because NodeConfig
-	// normalizes an empty server security to
-	// reality_xtls for reporting, while the
-	// transport serves plain VLESS when no crypto
-	// was configured (NewServer).
+	// The listener's security variant drives the handshake dispatch in
+	// handleConn. Derive it from the raw variant: the override's when
+	// present, the server's own otherwise.
 	sec := s.cfg.Security
 	if override != nil {
 		sec = override.Security
 	}
 
-	switch sec {
-	case "", "none":
-		sec = "none"
-	case "reality":
-		sec = "reality_xtls"
-	}
+	key := endpointKey{addr: config.Address, port: config.Port, security: normalizeListenerSecurity(sec)}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if nl, ok := s.listeners[nodeID]; ok {
-		if nl.addr == config.Address && nl.port == config.Port && nl.security == sec {
+		if nl.addr == key.addr && nl.port == key.port && nl.security == key.security {
 			return config, nil
 		}
 
-		// Effective endpoint changed: bind the replacement
-		// first and only tear the running listener down once
-		// the replacement is listening, so a failed rebind
-		// leaves the node serving its previous endpoint
-		// instead of nothing. The old listener's accept
-		// loop exits on its own (cancel + close);
-		// established connections are left untouched.
-		ln, err := listenerConfig.Listen(ctx, "tcp", net.JoinHostPort(config.Address, strconv.Itoa(config.Port)))
+		// Effective endpoint changed. Try to join an
+		// already-bound listener for the new endpoint (which
+		// is how several nodes share :443) or bind a new one.
+		// Bind-first so a failed rebind leaves the node on its
+		// previous listener. An override may only join the
+		// config-derived shared endpoint; pointing an override
+		// at another node's exclusive listener is a collision and
+		// must fail instead of silently serving the override UUID
+		// on that node's port.
+		share, err := s.acquireShareLocked(ctx, key, override == nil || s.isSharedEndpoint(key))
 		if err == nil {
-			s.swapNodeListener(ctx, nl, ln, nodeID, config.Address, config.Port, sec)
+			s.detachNodeLocked(nodeID)
+			s.attachNodeLocked(nodeID, share)
 
 			return config, nil
 		}
 
-		if nl.port != config.Port {
+		if errors.Is(err, errEndpointInUse) || nl.port != key.port || len(nl.share.nodes) > 1 {
 			// The replacement port is held by another
-			// listener: the previous one stays up and the
-			// caller is told the rebind failed.
-			return nil, fmt.Errorf("listening for node %d on port %d: %w", nodeID, config.Port, err)
+			// listener, or the node shares its current
+			// listener with other nodes that must keep
+			// serving: leave the previous binding intact.
+			return nil, fmt.Errorf("listening for node %d on port %d: %w", nodeID, key.port, err)
 		}
 
-		// Same port, different address or security
-		// variant: bind-first cannot succeed while the
-		// running listener holds the port. Tear it down
-		// and retry the bind; if that fails too, roll
-		// back by rebinding the original endpoint so the
-		// node never ends up without a listener.
-		origAddr, origPort, origSecurity := nl.addr, nl.port, nl.security
-		nl.cancel()
-		_ = nl.ln.Close()
+		// Same port, different address or security variant on
+		// an exclusive listener: bind-first cannot succeed
+		// while the running listener holds the port. Tear it
+		// down and retry the bind; if that fails too, roll back
+		// by rebinding the original endpoint so the node never
+		// ends up without a listener.
+		oldKey := endpointKey{addr: nl.addr, port: nl.port, security: nl.security}
+		s.detachNodeLocked(nodeID)
 
-		delete(s.listeners, nodeID)
-
-		ln, err = listenerConfig.Listen(ctx, "tcp", net.JoinHostPort(config.Address, strconv.Itoa(config.Port)))
-		if err == nil {
-			s.registerNodeListener(ctx, nodeID, config.Address, config.Port, sec, ln)
+		share, retryErr := s.acquireShareLocked(ctx, key, override == nil || s.isSharedEndpoint(key))
+		if retryErr == nil {
+			s.attachNodeLocked(nodeID, share)
 
 			return config, nil
 		}
 
-		rebindErr := fmt.Errorf("listening for node %d on port %d: %w", nodeID, config.Port, err)
+		rebindErr := fmt.Errorf("listening for node %d on port %d: %w", nodeID, key.port, retryErr)
 
-		origLn, origErr := listenerConfig.Listen(ctx, "tcp", net.JoinHostPort(origAddr, strconv.Itoa(origPort)))
-		if origErr != nil {
-			return nil, errors.Join(rebindErr, fmt.Errorf("rolling back node %d to %s:%d: %w", nodeID, origAddr, origPort, origErr))
+		oldShare, rollbackErr := s.acquireShareLocked(ctx, oldKey, true)
+		if rollbackErr != nil {
+			return nil, errors.Join(rebindErr, fmt.Errorf("rolling back node %d to %s:%d: %w", nodeID, oldKey.addr, oldKey.port, rollbackErr))
 		}
 
-		s.registerNodeListener(ctx, nodeID, origAddr, origPort, origSecurity, origLn)
+		s.attachNodeLocked(nodeID, oldShare)
 
 		return nil, rebindErr
 	}
 
-	ln, err := listenerConfig.Listen(ctx, "tcp", net.JoinHostPort(config.Address, strconv.Itoa(config.Port)))
+	share, err := s.acquireShareLocked(ctx, key, override == nil || s.isSharedEndpoint(key))
 	if err != nil {
-		return nil, fmt.Errorf("listening for node %d on port %d: %w", nodeID, config.Port, err)
+		return nil, fmt.Errorf("listening for node %d on port %d: %w", nodeID, key.port, err)
 	}
 
-	s.registerNodeListener(ctx, nodeID, config.Address, config.Port, sec, ln)
+	s.attachNodeLocked(nodeID, share)
 
 	return config, nil
 }
 
-// registerNodeListener stores a freshly bound listener for
-// the node and starts its accept loop. Callers hold s.mu.
-func (s *Server) registerNodeListener(ctx context.Context, nodeID types.NodeID, addr string, port int, security string, ln net.Listener) {
-	ctx, cancel := context.WithCancel(ctx)
+// isSharedEndpoint reports whether key is the config-derived shared
+// endpoint (listen_addr:listen_port when listen_port == max_listen_port),
+// the one endpoint multiple nodes are intended to share.
+func (s *Server) isSharedEndpoint(key endpointKey) bool {
+	return key.addr == s.cfg.ListenAddr &&
+		key.port == s.cfg.BaseListenPort &&
+		s.cfg.BaseListenPort == s.cfg.MaxListenPort &&
+		key.security == normalizeListenerSecurity(s.cfg.Security)
+}
 
-	nl := &nodeListener{
-		nodeID:   nodeID,
-		addr:     addr,
-		port:     port,
-		security: security,
+// controlHTTPHandler returns the installed control-plane handler when this
+// share is the open config-derived endpoint and terminates TLS. Exclusive node
+// listeners and plaintext endpoints never expose the control plane.
+func (s *Server) controlHTTPHandler(share *listenerShare) http.Handler {
+	if !share.open || share.security == "none" {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.httpHandler
+}
+
+// acquireShareLocked returns the listener serving key, binding a
+// new one when none exists. When allowJoin is false an already-bound
+// listener makes the acquisition fail, matching the exclusive-listener
+// collision semantics for per-node overrides. Callers hold s.mu.
+func (s *Server) acquireShareLocked(ctx context.Context, key endpointKey, allowJoin bool) (*listenerShare, error) {
+	if share, ok := s.shares[key]; ok {
+		if !allowJoin {
+			return nil, fmt.Errorf("%w (%s:%d)", errEndpointInUse, key.addr, key.port)
+		}
+
+		return share, nil
+	}
+
+	ln, err := listenerConfig.Listen(ctx, "tcp", net.JoinHostPort(key.addr, strconv.Itoa(key.port)))
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	share := &listenerShare{
+		addr:     key.addr,
+		port:     key.port,
+		security: key.security,
 		ln:       ln,
 		cancel:   cancel,
 		done:     make(chan struct{}),
+		nodes:    make(map[types.NodeID]struct{}),
+		open:     s.isSharedEndpoint(key),
 	}
-	s.listeners[nodeID] = nl
+	s.shares[key] = share
 
-	go s.acceptLoop(ctx, nl)
+	go s.acceptLoop(ctx, share)
+
+	return share, nil
 }
 
-// swapNodeListener replaces the node's running listener
-// with an already-bound replacement: the old listener's
-// accept loop exits (cancel + close; established
-// connections keep their deadline) and the replacement
-// takes over the map entry. Callers hold s.mu and must
-// have bound ln first, so the swap cannot leave the node
-// without a listener.
-func (s *Server) swapNodeListener(ctx context.Context, old *nodeListener, ln net.Listener, nodeID types.NodeID, addr string, port int, security string) {
-	old.cancel()
-	_ = old.ln.Close()
+// attachNodeLocked binds a node to an existing shared listener.
+// Callers hold s.mu.
+func (s *Server) attachNodeLocked(nodeID types.NodeID, share *listenerShare) {
+	share.nodes[nodeID] = struct{}{}
+	s.listeners[nodeID] = &nodeListener{
+		nodeID:   nodeID,
+		addr:     share.addr,
+		port:     share.port,
+		security: share.security,
+		share:    share,
+	}
+}
+
+// detachNodeLocked removes a node from its shared listener and
+// closes the listener when the last node leaves. The open config-derived
+// shared listener stays bound until Shutdown even with zero nodes, so
+// probes keep seeing the decoy handshake and new nodes can still bootstrap.
+// Callers hold s.mu.
+func (s *Server) detachNodeLocked(nodeID types.NodeID) {
+	nl, ok := s.listeners[nodeID]
+	if !ok {
+		return
+	}
 
 	delete(s.listeners, nodeID)
+	delete(nl.share.nodes, nodeID)
 
-	s.registerNodeListener(ctx, nodeID, addr, port, security, ln)
+	if len(nl.share.nodes) > 0 || nl.share.open {
+		return
+	}
+
+	key := endpointKey{addr: nl.addr, port: nl.port, security: nl.security}
+	if s.shares[key] == nl.share {
+		delete(s.shares, key)
+	}
+
+	nl.share.cancel()
+	_ = nl.share.ln.Close()
 }
 
-// Shutdown closes all per-node listeners and waits for the accept loops to
-// exit.
+// Shutdown closes all shared endpoint listeners and waits for the accept
+// loops to exit.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	listeners := make([]*nodeListener, 0, len(s.listeners))
-	for _, nl := range s.listeners {
-		listeners = append(listeners, nl)
+	shares := make([]*listenerShare, 0, len(s.shares))
+	for _, share := range s.shares {
+		shares = append(shares, share)
 	}
+	s.shares = make(map[endpointKey]*listenerShare)
 	s.listeners = make(map[types.NodeID]*nodeListener)
 	s.mu.Unlock()
 
-	for _, nl := range listeners {
-		nl.cancel()
-		_ = nl.ln.Close()
+	for _, share := range shares {
+		share.cancel()
+		_ = share.ln.Close()
 	}
 
 	done := make(chan struct{})
 	go func() {
-		for _, nl := range listeners {
-			<-nl.done
+		for _, share := range shares {
+			<-share.done
 		}
 		close(done)
 	}()
@@ -551,33 +691,70 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 }
 
-func (s *Server) acceptLoop(ctx context.Context, nl *nodeListener) {
-	defer close(nl.done)
+func (s *Server) acceptLoop(ctx context.Context, share *listenerShare) {
+	defer close(share.done)
 
 	for {
-		conn, err := nl.ln.Accept()
+		conn, err := share.ln.Accept()
 		if err != nil {
 			select {
 			case <-ctx.Done():
 				return
 			default:
-				log.Error().Err(err).Uint64("node_id", uint64(nl.nodeID)).Msg("xray: accept error")
+				log.Error().Err(err).Str("addr", share.ln.Addr().String()).Msg("xray: accept error")
 				continue
 			}
 		}
 
-		go s.handleConn(ctx, nl, conn)
+		go s.handleConn(ctx, share, conn)
 	}
 }
 
-func (s *Server) handleConn(ctx context.Context, nl *nodeListener, conn net.Conn) {
+// nodeForUUID resolves the node owning clientUUID among the nodes
+// registered on share. A UUID belonging to a node bound to another endpoint is
+// rejected. Unknown UUIDs are rejected on ordinary per-node listeners; the
+// open shared config-derived endpoint accepts them (returning node ID 0) so a
+// not-yet-registered node can bootstrap registration over VLESS — the control
+// plane still requires a pre-auth key or approval. Rejection closes the
+// connection without a VLESS version ack.
+func (s *Server) nodeForUUID(share *listenerShare, clientUUID string) (types.NodeID, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// A UUID belonging to a node bound elsewhere on this server must be
+	// rejected here even on the open shared endpoint — otherwise a node
+	// rebound to an override port could keep using the shared port.
+	for nodeID := range s.listeners {
+		expected := NodeUUID(nodeID, s.cfg.Secret)
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(clientUUID)) != 1 {
+			continue
+		}
+
+		if _, onShare := share.nodes[nodeID]; onShare {
+			return nodeID, true
+		}
+
+		return 0, false
+	}
+
+	// The shared endpoint accepts UUIDs of not-yet-registered nodes so
+	// they can complete registration over the stealth stream. Without
+	// this the first node (and every new node) could not reach the
+	// control plane because the listener only exists on :443.
+	if share.open {
+		return 0, true
+	}
+
+	return 0, false
+}
+
+func (s *Server) handleConn(ctx context.Context, share *listenerShare, conn net.Conn) {
 	defer conn.Close()
 
-	nodeID := nl.nodeID
-	// The listener carries the node's effective security
-	// variant: the per-node endpoint override when one is
-	// applied, the server-wide security otherwise.
-	security := nl.security
+	// The listener carries one effective security variant, fixed when the
+	// share was bound (server-wide security for the shared endpoint, the
+	// override's variant for an overridden endpoint).
+	security := share.security
 	// Reality path uses xtls/reality which steals the dest handshake;
 	// plain tls/xtls path uses utls.
 	dest := ""
@@ -593,21 +770,16 @@ func (s *Server) handleConn(ctx context.Context, nl *nodeListener, conn net.Conn
 	case s.realityConfig != nil && security == "reality_xtls":
 		rConn, err := reality.Server(ctx, conn, s.realityConfig)
 		if err != nil {
+			// xtls/reality already forwards unauthenticated ClientHellos to
+			// the decoy dest itself (MirrorConn). Do not dial the dest again
+			// here: a second connection without replaying the ClientHello is
+			// an observable fingerprint and gives the probe a broken response
+			// instead of the genuine decoy handshake.
 			realityHandshakeFailure.WithLabelValues(dest, sni, "reality_server").Inc()
-			log.Error().Err(err).Uint64("node_id", uint64(nodeID)).Msg("xray: Reality handshake failed — falling back to decoy dest to avoid fingerprintable RST")
-			// Fallback to decoy dest to mimic legitimate TLS site behavior.
-			// Without this, we send RST while decoy would return 400/301,
-			// giving a fingerprint oracle.
-			if dest != "" {
-				// Attempt to proxy the already-read ClientHello to dest
-				// Dial dest and relay; best-effort to avoid RST.
-				if dConn, dErr := s.realityConfig.DialContext(ctx, "tcp", dest); dErr == nil {
-					defer dConn.Close()
-					// Relay both directions briefly to look like decoy
-					go func() { _, _ = io.Copy(dConn, conn) }()
-					_, _ = io.Copy(conn, dConn)
-				}
-			}
+			// Unauthenticated probes land here on every public :443 scan (the
+			// client is relayed to the decoy by xtls/reality). Keep them out of
+			// default logs so probe traffic cannot flood operator logs.
+			log.Debug().Err(err).Str("addr", share.ln.Addr().String()).Msg("xray: Reality handshake failed")
 			return
 		}
 		realityHandshakeSuccess.WithLabelValues(dest, sni).Inc()
@@ -615,7 +787,7 @@ func (s *Server) handleConn(ctx context.Context, nl *nodeListener, conn net.Conn
 	case s.tlsConfig != nil && (security == "tls" || security == "xtls"):
 		tlsConn := utls.Server(conn, s.tlsConfig)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			log.Error().Err(err).Uint64("node_id", uint64(nodeID)).Msg("xray: TLS handshake failed")
+			log.Error().Err(err).Str("addr", share.ln.Addr().String()).Msg("xray: TLS handshake failed")
 			return
 		}
 		conn = tlsConn
@@ -629,7 +801,7 @@ func (s *Server) handleConn(ctx context.Context, nl *nodeListener, conn net.Conn
 		// closed: never silently fall back to plain VLESS or
 		// another variant.
 		log.Error().
-			Uint64("node_id", uint64(nodeID)).
+			Str("addr", share.ln.Addr().String()).
 			Str("security", security).
 			Msg("xray: node endpoint security variant unavailable on this server — closing connection")
 
@@ -638,6 +810,35 @@ func (s *Server) handleConn(ctx context.Context, nl *nodeListener, conn net.Conn
 
 	deadline := time.Now().Add(s.cfg.Timeout)
 	if err := conn.SetDeadline(deadline); err != nil {
+		return
+	}
+
+	// The open shared endpoint serves the control plane over the same TLS
+	// front: after the Reality/TLS handshake, an HTTP request starts with an
+	// ASCII method token, while a VLESS stream starts with the version byte
+	// 0x00. Peek the first byte without consuming it and dispatch.
+	if handler := s.controlHTTPHandler(share); handler != nil {
+		br := bufio.NewReader(conn)
+		first, err := br.Peek(1)
+		if err != nil {
+			log.Warn().Err(err).Str("remote_addr", conn.RemoteAddr().String()).Msg("xray: reading connection preamble")
+			return
+		}
+
+		if first[0] != vlessVersion {
+			_ = conn.SetDeadline(time.Time{})
+			s.serveHTTPConn(handler, conn, br)
+			return
+		}
+
+		clientUUID, rest, err := ParseVLESSRequest(br)
+		if err != nil {
+			log.Warn().Err(err).Str("remote_addr", conn.RemoteAddr().String()).Msg("xray: malformed VLESS header")
+			return
+		}
+
+		_ = conn.SetDeadline(time.Time{})
+		s.routeVLESS(share, conn, clientUUID, rest)
 		return
 	}
 
@@ -650,20 +851,94 @@ func (s *Server) handleConn(ctx context.Context, nl *nodeListener, conn net.Conn
 	// The header has been consumed; the payload stream may now run
 	// indefinitely.
 	_ = conn.SetDeadline(time.Time{})
+	s.routeVLESS(share, conn, clientUUID, rest)
+}
 
-	expected := NodeUUID(nodeID, s.cfg.Secret)
-	if clientUUID != expected {
-		// Never log expected UUID — it is HMAC(secret,"uuid-namespace")[:16]→UUIDv5,
-		// a long-term credential. Logging it to stdout/control_logs leaks it.
-		// Log only node_id and truncated got_uuid for debugging.
+// serveHTTPConn serves the control-plane handler over one already-authenticated
+// TLS/Reality connection. srv.Serve blocks until the connection is closed (the
+// listener's second Accept waits for trackedConn.Close), so the caller's defer
+// conn.Close() does not tear the stream down mid-response.
+func (s *Server) serveHTTPConn(handler http.Handler, conn net.Conn, br *bufio.Reader) {
+	tracker := &trackedConn{
+		Conn: &bufferedConn{Conn: conn, r: br},
+		done: make(chan struct{}),
+	}
+
+	ln := &singleConnListener{conn: tracker, done: tracker.done}
+
+	//nolint:exhaustruct_v5 // only the HTTP control-plane timeouts relevant to this stream are set
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Debug().Err(err).Msg("xray: control-plane HTTP server stopped")
+	}
+}
+
+// singleConnListener returns one accepted connection, then blocks on the
+// connection's done channel until it closes. That keeps http.Server.Serve
+// running for the lifetime of the hijacked TLS stream.
+type singleConnListener struct {
+	conn   net.Conn
+	done   <-chan struct{}
+	mu     sync.Mutex
+	served bool
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if !l.served {
+		l.served = true
+		conn := l.conn
+		l.mu.Unlock()
+
+		return conn, nil
+	}
+	l.mu.Unlock()
+
+	<-l.done
+
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error { return nil }
+
+func (l *singleConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+// trackedConn closes done exactly once when the HTTP server closes the
+// connection, unblocking singleConnListener.Accept.
+type trackedConn struct {
+	net.Conn
+	once sync.Once
+	done chan struct{}
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() { close(c.done) })
+
+	return c.Conn.Close()
+}
+
+// routeVLESS validates the VLESS UUID against the share and hands the stream
+// to the application handler after the version ack.
+func (s *Server) routeVLESS(share *listenerShare, conn net.Conn, clientUUID string, rest *bufio.Reader) {
+
+	nodeID, ok := s.nodeForUUID(share, clientUUID)
+	if !ok {
+		// Never log expected UUIDs — they are HMAC(secret,"uuid-namespace")[:16]→UUIDv5,
+		// long-term credentials. Logging them leaks them. Log only a truncated
+		// got_uuid for debugging.
 		gotPrefix := clientUUID
 		if len(gotPrefix) > 8 {
 			gotPrefix = gotPrefix[:8]
 		}
 		log.Warn().
-			Uint64("node_id", uint64(nodeID)).
+			Str("addr", share.ln.Addr().String()).
 			Str("got_uuid_prefix", gotPrefix).
-			Msg("xray: rejecting connection: UUID mismatch")
+			Msg("xray: rejecting connection: unknown VLESS UUID")
 		return
 	}
 

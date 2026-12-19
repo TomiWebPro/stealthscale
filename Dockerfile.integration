@@ -37,8 +37,8 @@ RUN mkdir -p /var/run/stealthscale /var/lib/stealthscale /etc/stealthscale
 COPY --from=builder /go/bin/stscale /usr/local/bin/stscale
 RUN ln -sf /usr/local/bin/stscale /usr/local/bin/stealthscale
 
-# Persisted state and VLESS Reality secret must be on a volume; expose control,
-# metrics, STUN and the VLESS port range.
+# Persisted state and VLESS Reality secret must be on a volume; expose the shared
+# VLESS+Reality endpoint, control, metrics and STUN.
 VOLUME ["/var/lib/stealthscale", "/etc/stealthscale"]
-EXPOSE 8080/tcp 9090/tcp 3478/udp 10001-10100/tcp
+EXPOSE 443/tcp 8080/tcp 9090/tcp 3478/udp
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/stscale", "health"]

@@ -78,13 +78,13 @@ prefixes:
 # XRay/VLESS transport (StealthScale)
 #
 # Replaces WireGuard with VLESS as the transport layer for control plane
-# traffic. When enabled, every node gets a dedicated VLESS listener on a
-# deterministic port (derived from the node ID), authenticated by a
-# deterministic UUID. Clients must use a StealthScale-patched Tailscale
-# client that dials VLESS instead of WireGuard.
+# traffic. By default (listen_port == max_listen_port == 443) every node
+# shares one Reality listener on :443 and is selected by its deterministic
+# VLESS UUID after the handshake. Clients must use a StealthScale-patched
+# Tailscale client that dials VLESS instead of WireGuard.
 #
-# The UUID and port for a node never change across restarts; fetch them
-# with:
+# The UUID (and port, when a range is configured) never changes across
+# restarts; fetch it with:
 #
 #   stealthscale nodes vless <node-id>
 #
@@ -103,15 +103,16 @@ xray:
   # run multiple coordinators that must share one identity.
   secret: ""
 
-  # Address the per-node VLESS listeners bind to.
+  # Address the VLESS listener(s) bind to.
   listen_addr: 0.0.0.0
 
-  # First port in the per-node allocation range.
-  listen_port: 10001
-
-  # Last port in the per-node allocation range. Each node's port is derived
-  # deterministically from its node ID within [listen_port, max_listen_port].
-  max_listen_port: 10100
+  # VLESS port range. Set listen_port and max_listen_port both to 443 so
+  # every node shares a single Reality listener on :443; the VLESS UUID
+  # selects the node after the handshake. A wider range allocates a
+  # distinct deterministic port per node (fingerprintable — avoid in
+  # production stealth deployments).
+  listen_port: 443
+  max_listen_port: 443
 
   # Transport security: "reality_xtls" (default, VLESS+Reality via XTLS+uTLS),
   # "none" for plain VLESS, "tls" or "xtls" for TLS-wrapped VLESS.

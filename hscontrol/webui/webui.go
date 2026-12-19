@@ -764,7 +764,7 @@ func handleNodes(w http.ResponseWriter, r *http.Request, cfg *types.Config, st S
 
 		vless := map[string]any{
 			"uuid": xray.NodeUUID(n.ID(), cfg.XRay.Secret),
-			"port": xray.NodePort(n.ID(), cfg.XRay.Secret, 10001, 10100),
+			"port": xray.NodePort(n.ID(), cfg.XRay.Secret, cfg.XRay.BaseListenPort, cfg.XRay.MaxListenPort),
 		}
 		// An applied endpoint override replaces the
 		// derived port and pins the endpoint address and

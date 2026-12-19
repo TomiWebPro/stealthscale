@@ -33,6 +33,10 @@ func init() {
 	upCmd.Flags().String("node-id", "", "Node ID on the coordinator — fetch the stealth endpoint from its Web UI API (GET /web/api/vless/{id}) instead of copy/pasting --vless-uri")
 	upCmd.Flags().String("api-key", "", "Coordinator API key sent as Bearer for the --node-id endpoint fetch; defaults to STEALTHSCALE_CLI_API_KEY. Required only when the coordinator enforces stealth control (xray.stealth.enforce_control)")
 	upCmd.Flags().String("address", "", "Override the address in the VLESS endpoint (e.g. when the coordinator's xray.listen_addr is 0.0.0.0)")
+	upCmd.Flags().String("pbk", "", "Reality public key (hex) for reaching the coordinator's shared TLS front during --node-id discovery (from any node's VLESS URI / `stscale nodes vless`)")
+	upCmd.Flags().String("sid", "", "Reality short id (hex) for reaching the coordinator's shared TLS front during --node-id discovery")
+	upCmd.Flags().String("dest", "", "Reality decoy destination for the coordinator's shared TLS front (default www.cloudflare.com:443)")
+	upCmd.Flags().String("fp", "", "uTLS fingerprint for the coordinator's shared TLS front (default chrome)")
 	// Alias --endpoint for --vless-uri so --vless doesn't sound lame; VLESS is the
 	// default transport anyway (xray.enabled=true, security=reality_xtls), no
 	// --vless boolean needed. Holepunching via DERP/STUN is exempt.
@@ -106,6 +110,10 @@ Examples:
 		nodeIDStr, _ := cmd.Flags().GetString("node-id")
 		apiKey, _ := cmd.Flags().GetString("api-key")
 		addressOverride, _ := cmd.Flags().GetString("address")
+		pbk, _ := cmd.Flags().GetString("pbk")
+		sid, _ := cmd.Flags().GetString("sid")
+		realityDest, _ := cmd.Flags().GetString("dest")
+		realityFP, _ := cmd.Flags().GetString("fp")
 		hostname, _ := cmd.Flags().GetString("hostname")
 		stateDir, _ := cmd.Flags().GetString("state-dir")
 		insecure, _ := cmd.Flags().GetBool("insecure")
@@ -132,10 +140,19 @@ Examples:
 				apiKey = os.Getenv("STEALTHSCALE_CLI_API_KEY")
 			}
 
+			frontCfg, frontErr := coordinatorFrontConfig(coordinator, pbk, sid, realityDest, realityFP)
+			if frontErr != nil {
+				return frontErr
+			}
+
 			pterm.Info.Printf("fetching VLESS endpoint for node %s from %s...\n", nodeIDStr, coordinator)
 
-			vlessURI, err = fetchVLESSURI(ctx, coordinator, nodeID, apiKey, insecure)
+			vlessURI, err = fetchVLESSURI(ctx, coordinator, nodeID, apiKey, insecure, frontCfg)
 			if err != nil {
+				if frontCfg == nil {
+					return fmt.Errorf("%w\n\nIf the coordinator's control plane is only served on its shared Reality front (https://<host>:443, the default), pass --pbk and --sid (from any node's VLESS URI / `stscale nodes vless <id>`; --dest/--fp if non-default), or use --vless-uri", err)
+				}
+
 				return err
 			}
 
@@ -164,7 +181,7 @@ Examples:
 			cfg.Address = addressOverride
 		}
 		if coordinator != "" {
-			if _, err := url.Parse(coordinator); err != nil {
+			if _, err := parseCoordinatorURL(coordinator); err != nil {
 				return fmt.Errorf("invalid --coordinator URL %q: %w", coordinator, err)
 			}
 		}
@@ -184,7 +201,7 @@ Examples:
 		pterm.Info.Printf("dialling VLESS %s@%s:%d (security=%s, dest=%s, fp=%s)...\n", cfg.ID[:8]+"...", cfg.Address, cfg.Port, cfg.Security, cfg.Dest, cfg.FP)
 		conn, err := xray.DialVLESS(ctx, cfg)
 		if err != nil {
-			return fmt.Errorf("VLESS dial failed (stealth transport not satisfied): %w\n\nHints:\n- endpoint must be reachable (firewall: xray.listen_port..max_listen_port)\n- UUID/port derived from xray.secret — ensure coordinator's secret is stable\n- pbk/sid mismatch: verify 'stscale nodes vless <id>' output (PBK/SID/Dest/FP columns) matches the client's URI\n- if the URI contains 0.0.0.0 (coordinator's xray.listen_addr), pass --address <public-IP-or-FQDN> or set xray.listen_addr on the coordinator\n- check 'curl http://<coordinator>/web/api/derp | jq .stealth_satisfied' and 'stscale health'", err)
+			return fmt.Errorf("VLESS dial failed (stealth transport not satisfied): %w\n\nHints:\n- endpoint must be reachable (firewall: shared tcp/443, or xray.listen_port..max_listen_port when a range is configured)\n- UUID/port derived from xray.secret — ensure coordinator's secret is stable\n- pbk/sid mismatch: verify 'stscale nodes vless <id>' output (PBK/SID/Dest/FP columns) matches the client's URI\n- if the URI contains 0.0.0.0 (coordinator's xray.listen_addr), pass --address <public-IP-or-FQDN> or set xray.listen_addr on the coordinator\n- check 'curl http://<coordinator>/web/api/derp | jq .stealth_satisfied' and 'stscale health'", err)
 		}
 		defer conn.Close()
 		pterm.Success.Printf("VLESS handshake succeeded to %s:%d (security=%s, utls=%s)\n", cfg.Address, cfg.Port, cfg.Security, cfg.FP)
@@ -214,9 +231,10 @@ Examples:
 		}
 
 		// Fetch server's Noise public key via coordinator's /key endpoint.
-		// This is done over plain HTTPS (not VLESS) for discovery; the subsequent
-		// registration is over VLESS+noise per project policy.
-		serverPub, err := fetchServerNoiseKey(ctx, coordinator, insecure)
+		// With a Reality endpoint and an https coordinator, discovery rides the
+		// same shared Reality/TLS front on port 443 instead of a separate
+		// plaintext control port; registration stays inside VLESS+noise.
+		serverPub, err := fetchServerNoiseKey(ctx, coordinator, insecure, cfg)
 		if err != nil {
 			return fmt.Errorf("fetching coordinator noise key from %s/key: %w", coordinator, err)
 		}
@@ -538,21 +556,96 @@ func loadOrCreateNodeKey(stateDir string) (key.NodePrivate, error) {
 	return k, nil
 }
 
-func fetchServerNoiseKey(ctx context.Context, coordinator string, insecure bool) (key.MachinePublic, error) {
+// parseCoordinatorURL parses a coordinator URL, defaulting a scheme-less
+// value to https:// so discovery carries API keys over TLS.
+func parseCoordinatorURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, fmt.Errorf("empty coordinator URL")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+
+	return url.Parse(raw)
+}
+
+// coordinatorFrontConfig builds the transport-only VLESS config used to
+// authenticate the coordinator's shared Reality front during --node-id
+// discovery. A node not yet registered has no endpoint UUID to authenticate
+// with, so the operator supplies the coordinator-wide Reality public key and
+// short id (present in any node's VLESS URI). Returns nil when no public key
+// is given, which keeps plain/local coordinator URLs working unchanged.
+func coordinatorFrontConfig(
+	coordinator, pbk, sid, dest, fp string,
+) (*xray.VLESSConfig, error) {
+	pbk = strings.TrimSpace(pbk)
+	if pbk == "" {
+		return nil, nil //nolint:nilnil // absence of front params selects plain discovery
+	}
+
+	u, err := parseCoordinatorURL(coordinator)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --coordinator URL %q: %w", coordinator, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("invalid --coordinator URL %q: missing host", coordinator)
+	}
+	port := 443
+	if u.Port() != "" {
+		port, err = strconv.Atoi(u.Port())
+		if err != nil || port <= 0 || port > 65535 {
+			return nil, fmt.Errorf("invalid --coordinator URL %q: bad port", coordinator)
+		}
+	} else if u.Scheme == "http" {
+		port = 80
+	}
+	if strings.TrimSpace(dest) == "" {
+		dest = "www.cloudflare.com:443"
+	}
+	if strings.TrimSpace(fp) == "" {
+		fp = "chrome"
+	}
+
+	return &xray.VLESSConfig{
+		Network:   "tcp",
+		Address:   host,
+		Port:      port,
+		Security:  "reality_xtls",
+		Timeout:   15 * time.Second,
+		Dest:      strings.TrimSpace(dest),
+		FP:        strings.TrimSpace(fp),
+		PublicKey: pbk,
+		ShortID:   strings.TrimSpace(sid),
+		SpiderX:   "/",
+	}, nil //nolint:exhaustruct_v5 // front-only transport config has no node UUID
+}
+
+func fetchServerNoiseKey(
+	ctx context.Context,
+	coordinator string,
+	insecure bool,
+	endpoint *xray.VLESSConfig,
+) (key.MachinePublic, error) {
 	var zero key.MachinePublic
-	u, err := url.Parse(coordinator)
+
+	u, err := parseCoordinatorURL(coordinator)
 	if err != nil {
 		return zero, err
 	}
 	// Ensure we hit /key with capability version query
 	keyURL := strings.TrimSuffix(coordinator, "/") + fmt.Sprintf("/key?v=%d", tailcfg.CurrentCapabilityVersion)
 	if u.Scheme == "" {
-		keyURL = "http://" + keyURL
+		if endpointUsesReality(endpoint) {
+			keyURL = "https://" + keyURL
+		} else {
+			keyURL = "http://" + keyURL
+		}
 	}
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	if insecure || u.Scheme == "http" {
-		httpClient.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	}
+	httpClient, cleanup := newCoordinatorHTTPClient(keyURL, insecure, endpoint)
+	defer cleanup()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, keyURL, nil)
 	if err != nil {
 		return zero, err
@@ -573,6 +666,60 @@ func fetchServerNoiseKey(ctx context.Context, coordinator string, insecure bool)
 		return zero, fmt.Errorf("server returned zero Noise public key")
 	}
 	return k.PublicKey, nil
+}
+
+// endpointUsesReality reports whether the endpoint carries usable Reality
+// parameters that can authenticate a TLS front for control-plane requests.
+func endpointUsesReality(cfg *xray.VLESSConfig) bool {
+	if cfg == nil || cfg.PublicKey == "" {
+		return false
+	}
+	switch cfg.Security {
+	case "", "reality", "reality_xtls":
+		return true
+	default:
+		return false
+	}
+}
+
+// newCoordinatorHTTPClient builds the HTTP client for a coordinator request.
+// When the coordinator URL is HTTPS and endpoint is a Reality VLESS config,
+// requests are carried inside a Reality-authenticated TLS stream to the
+// endpoint's address/port (the shared TLS front) instead of a plain HTTPS
+// control port. Plain HTTP URLs (local/loopback discovery) and non-Reality
+// deployments use the URL as given. The returned cleanup closes idle
+// connections.
+func newCoordinatorHTTPClient(
+	rawURL string,
+	insecure bool,
+	endpoint *xray.VLESSConfig,
+) (*http.Client, func()) {
+	u, _ := parseCoordinatorURL(rawURL)
+
+	if u != nil && u.Scheme == "https" && endpointUsesReality(endpoint) {
+		//nolint:exhaustruct_v5 // partial Transport literal is deliberate
+		tr := &http.Transport{
+			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return xray.DialRealityTLS(ctx, endpoint)
+			},
+			DisableKeepAlives: true,
+		}
+
+		return &http.Client{Timeout: 10 * time.Second, Transport: tr}, tr.CloseIdleConnections
+	}
+
+	//nolint:exhaustruct_v5 // partial literal is deliberate
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	if insecure || (u != nil && u.Scheme == "http") {
+		//nolint:exhaustruct_v5 // partial literal is deliberate
+		tr := &http.Transport{
+			//nolint:gosec // intentionally insecure for self-signed coordinators
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:exhaustruct_v5
+		}
+		httpClient.Transport = tr
+	}
+
+	return httpClient, httpClient.CloseIdleConnections
 }
 
 // vlessEndpointResponse is the JSON body served by the
@@ -620,29 +767,29 @@ var (
 // coordinator. When stealth control enforcement is on
 // (xray.stealth.enforce_control), the Web UI API requires an API
 // key — pass it via --api-key or STEALTHSCALE_CLI_API_KEY.
-func fetchVLESSURI(ctx context.Context, coordinator string, nodeID types.NodeID, apiKey string, insecure bool) (string, error) {
-	u, err := url.Parse(coordinator)
+func fetchVLESSURI(
+	ctx context.Context,
+	coordinator string,
+	nodeID types.NodeID,
+	apiKey string,
+	insecure bool,
+	front *xray.VLESSConfig,
+) (string, error) {
+	_, err := parseCoordinatorURL(coordinator)
 	if err != nil {
 		return "", fmt.Errorf("invalid --coordinator URL %q: %w", coordinator, err)
 	}
 
 	endpointURL := strings.TrimSuffix(coordinator, "/") + "/web/api/vless/" + strconv.FormatUint(uint64(nodeID), 10)
-	if u.Scheme == "" {
+	if !strings.Contains(coordinator, "://") {
 		// The fetch may carry a Bearer API key, so default to HTTPS
 		// for scheme-less coordinator URLs; pass http:// explicitly
 		// for local plain-HTTP coordinators.
 		endpointURL = "https://" + endpointURL
 	}
 
-	//nolint:exhaustruct_v5 // partial literal is deliberate, same as fetchServerNoiseKey
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	if insecure || u.Scheme == "http" {
-		//nolint:exhaustruct_v5 // partial literal is deliberate, same as fetchServerNoiseKey
-		httpClient.Transport = &http.Transport{
-			//nolint:gosec // intentionally insecure for self-signed coordinators
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:exhaustruct_v5
-		}
-	}
+	httpClient, cleanup := newCoordinatorHTTPClient(endpointURL, insecure, front)
+	defer cleanup()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointURL, nil)
 	if err != nil {

@@ -175,10 +175,10 @@ func TestParseVLESSRequestRejectsLongAddons(t *testing.T) {
 
 	// Build header with addons length = 255 but only provide 10 actual bytes.
 	data := make([]byte, 0, 1+vlessUUIDLen+1+10)
-	data = append(data, 0)                                    // version
-	data = append(data, u.Bytes()...)                          // UUID
-	data = append(data, 255)                                   // addons len = 255
-	data = append(data, []byte("only-ten-bytes")[:10]...)     // short payload
+	data = append(data, 0)                                // version
+	data = append(data, u.Bytes()...)                     // UUID
+	data = append(data, 255)                              // addons len = 255
+	data = append(data, []byte("only-ten-bytes")[:10]...) // short payload
 
 	_, _, err = ParseVLESSRequest(bytes.NewReader(data))
 	assert.Error(t, err, "oversized addon claim should return an error")
@@ -1027,4 +1027,345 @@ func TestEnsureNodeListenerSamePortAddressRebind(t *testing.T) {
 	_, err = io.ReadFull(conn, ack[:])
 	require.NoError(t, err, "the rebound listener must serve the VLESS handshake")
 	assert.Equal(t, uint8(vlessVersion), ack[0])
+}
+
+func reserveFreePort(t *testing.T) int {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx // test fixture
+	require.NoError(t, err)
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	return port
+}
+
+func dialVLESSAndSend(
+	t *testing.T,
+	ctx context.Context,
+	addr string,
+	nodeID types.NodeID,
+	payload string,
+) (byte, error) {
+	t.Helper()
+
+	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", addr)
+	require.NoError(t, err)
+
+	defer conn.Close()
+
+	header := vlessHeader(t, nodeID)
+	_, err = conn.Write(append(header, payload...))
+
+	// A rejected UUID may close the connection mid-write; that is
+	// fine here — the read below is what the test asserts on.
+	_ = err
+
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.CloseWrite()
+	}
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+
+	var ack [1]byte
+
+	_, err = io.ReadFull(conn, ack[:])
+
+	return ack[0], err
+}
+
+func TestSharedListenerRoutesByUUID(t *testing.T) {
+	port := reserveFreePort(t)
+
+	cfg := testXRayConfig()
+	cfg.BaseListenPort = port
+	cfg.MaxListenPort = port
+
+	payloads := make(chan string, 4)
+
+	server, err := NewServer(&cfg, func(conn net.Conn) {
+		payload, err := io.ReadAll(conn)
+		require.NoError(t, err)
+
+		payloads <- string(payload)
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	defer func() { _ = server.Shutdown(context.Background()) }()
+
+	addr := fmt.Sprintf("%s:%d", cfg.ListenAddr, port)
+
+	for _, nodeID := range []types.NodeID{2001, 2002} {
+		config, err := server.EnsureNodeListener(ctx, nodeID, nil)
+		require.NoError(t, err)
+		assert.Equal(t, port, config.Port)
+	}
+
+	server.mu.Lock()
+	assert.Len(t, server.shares, 1, "nodes on the same port must share one TCP listener")
+
+	server.mu.Unlock()
+
+	for _, tc := range []struct {
+		id      types.NodeID
+		payload string
+	}{
+		{id: 2001, payload: "from-node-2001"},
+		{id: 2002, payload: "from-node-2002"},
+	} {
+		ack, err := dialVLESSAndSend(t, ctx, addr, tc.id, tc.payload)
+		require.NoError(t, err)
+		assert.Equal(t, uint8(vlessVersion), ack)
+
+		select {
+		case got := <-payloads:
+			assert.Equal(t, tc.payload, got)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("handler was not invoked for node %d", tc.id)
+		}
+	}
+
+	// The shared endpoint accepts a not-yet-registered UUID so a new
+	// node can bootstrap its Noise registration over VLESS.
+	ack, err := dialVLESSAndSend(t, ctx, addr, types.NodeID(9999), "bootstrap")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "bootstrap", <-payloads)
+}
+
+func TestSharedListenerBindsBeforeFirstNode(t *testing.T) {
+	port := reserveFreePort(t)
+
+	cfg := testXRayConfig()
+	cfg.BaseListenPort = port
+	cfg.MaxListenPort = port
+
+	payloads := make(chan string, 1)
+
+	server, err := NewServer(&cfg, func(conn net.Conn) {
+		payload, err := io.ReadAll(conn)
+		require.NoError(t, err)
+
+		payloads <- string(payload)
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	defer func() { _ = server.Shutdown(context.Background()) }()
+
+	require.NoError(t, server.EnsureSharedListener(ctx))
+
+	ack, err := dialVLESSAndSend(t, ctx, fmt.Sprintf("%s:%d", cfg.ListenAddr, port), types.NodeID(1), "first-node")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "first-node", <-payloads)
+}
+
+func TestSharedListenerRebindKeepsOtherNodesServing(t *testing.T) {
+	port := reserveFreePort(t)
+
+	cfg := testXRayConfig()
+	cfg.BaseListenPort = port
+	cfg.MaxListenPort = port
+
+	payloads := make(chan string, 4)
+
+	server, err := NewServer(&cfg, func(conn net.Conn) {
+		payload, err := io.ReadAll(conn)
+		require.NoError(t, err)
+
+		payloads <- string(payload)
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	defer func() { _ = server.Shutdown(context.Background()) }()
+
+	for _, nodeID := range []types.NodeID{2101, 2102} {
+		_, err := server.EnsureNodeListener(ctx, nodeID, nil)
+		require.NoError(t, err)
+	}
+
+	overridePort := reserveFreePort(t)
+	override := &VLESSConfig{ //nolint:exhaustruct_v5 // test fixture: only fields under test
+		ID:       NodeUUID(2101, ""),
+		Network:  "tcp",
+		Address:  cfg.ListenAddr,
+		Port:     overridePort,
+		Security: "none",
+	}
+
+	_, err = server.EnsureNodeListener(ctx, types.NodeID(2101), override)
+	require.NoError(t, err)
+
+	// The shared listener stays up for node 2102.
+	ack, err := dialVLESSAndSend(t, ctx, fmt.Sprintf("%s:%d", cfg.ListenAddr, port), types.NodeID(2102), "node-2102")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "node-2102", <-payloads)
+
+	// Node 2101 is no longer accepted on the shared port...
+	_, err = dialVLESSAndSend(t, ctx, fmt.Sprintf("%s:%d", cfg.ListenAddr, port), types.NodeID(2101), "stale")
+	require.Error(t, err)
+
+	// ...and is served on its overridden port.
+	ack, err = dialVLESSAndSend(t, ctx, fmt.Sprintf("%s:%d", cfg.ListenAddr, override.Port), types.NodeID(2101), "node-2101")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "node-2101", <-payloads)
+}
+
+func TestSharedListenerStaysBoundAfterLastNodeRebind(t *testing.T) {
+	port := reserveFreePort(t)
+
+	cfg := testXRayConfig()
+	cfg.BaseListenPort = port
+	cfg.MaxListenPort = port
+
+	payloads := make(chan string, 4)
+
+	server, err := NewServer(&cfg, func(conn net.Conn) {
+		payload, err := io.ReadAll(conn)
+		require.NoError(t, err)
+
+		payloads <- string(payload)
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	defer func() { _ = server.Shutdown(context.Background()) }()
+
+	require.NoError(t, server.EnsureSharedListener(ctx))
+
+	const nodeID = types.NodeID(2201)
+
+	_, err = server.EnsureNodeListener(ctx, nodeID, nil)
+	require.NoError(t, err)
+
+	overridePort := reserveFreePort(t)
+	override := &VLESSConfig{ //nolint:exhaustruct_v5 // test fixture: only fields under test
+		ID:       NodeUUID(nodeID, ""),
+		Network:  "tcp",
+		Address:  cfg.ListenAddr,
+		Port:     overridePort,
+		Security: "none",
+	}
+
+	_, err = server.EnsureNodeListener(ctx, nodeID, override)
+	require.NoError(t, err)
+
+	// The open config-derived share must remain bound with zero nodes.
+	server.mu.Lock()
+	_, stillBound := server.shares[endpointKey{
+		addr:     cfg.ListenAddr,
+		port:     port,
+		security: "none",
+	}]
+	server.mu.Unlock()
+
+	assert.True(t, stillBound, "open shared listener must stay bound after its last node moves away")
+
+	sharedAddr := fmt.Sprintf("%s:%d", cfg.ListenAddr, port)
+
+	// The rebound node's UUID is rejected on the shared port...
+	_, err = dialVLESSAndSend(t, ctx, sharedAddr, nodeID, "stale-uuid")
+	require.Error(t, err)
+
+	// ...unknown UUIDs can still bootstrap through the open share...
+	ack, err := dialVLESSAndSend(t, ctx, sharedAddr, types.NodeID(2299), "bootstrap-after-rebind")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "bootstrap-after-rebind", <-payloads)
+
+	// ...and the node is served on its overridden port.
+	ack, err = dialVLESSAndSend(t, ctx, fmt.Sprintf("%s:%d", cfg.ListenAddr, overridePort), nodeID, "override")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "override", <-payloads)
+}
+
+func TestOverrideCollidingWithLiveListenerFailsClosed(t *testing.T) {
+	cfg := testXRayConfig()
+
+	ownerID := types.NodeID(2301)
+	nodeID := types.NodeID(2302)
+
+	// Pick a node whose derived port differs from the owner's so the
+	// override is a genuine collision on the owner's live listener.
+	for NodePort(ownerID, "", cfg.BaseListenPort, cfg.MaxListenPort) ==
+		NodePort(nodeID, "", cfg.BaseListenPort, cfg.MaxListenPort) {
+		nodeID++
+	}
+
+	payloads := make(chan string, 4)
+
+	server, err := NewServer(&cfg, func(conn net.Conn) {
+		payload, err := io.ReadAll(conn)
+		require.NoError(t, err)
+
+		payloads <- string(payload)
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	defer func() { _ = server.Shutdown(context.Background()) }()
+
+	ownerCfg, err := server.EnsureNodeListener(ctx, ownerID, nil)
+	require.NoError(t, err)
+
+	nodeCfg, err := server.EnsureNodeListener(ctx, nodeID, nil)
+	require.NoError(t, err)
+
+	conflicting := &VLESSConfig{ //nolint:exhaustruct_v5 // test fixture: only fields under test
+		ID:       NodeUUID(nodeID, ""),
+		Network:  "tcp",
+		Address:  ownerCfg.Address,
+		Port:     ownerCfg.Port,
+		Security: "none",
+	}
+
+	_, err = server.EnsureNodeListener(ctx, nodeID, conflicting)
+	require.Error(t, err)
+	require.ErrorIs(t, err, errEndpointInUse)
+	require.ErrorContains(t, err, "listening for node")
+	require.ErrorContains(t, err, strconv.Itoa(ownerCfg.Port))
+
+	ownerAddr := fmt.Sprintf("%s:%d", ownerCfg.Address, ownerCfg.Port)
+
+	// The owner keeps serving and rejects the conflicting node's UUID.
+	ack, err := dialVLESSAndSend(t, ctx, ownerAddr, ownerID, "owner")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "owner", <-payloads)
+
+	_, err = dialVLESSAndSend(t, ctx, ownerAddr, nodeID, "conflict")
+	require.Error(t, err)
+
+	// The conflicting node kept its own derived listener.
+	nodeAddr := fmt.Sprintf("%s:%d", nodeCfg.Address, nodeCfg.Port)
+	ack, err = dialVLESSAndSend(t, ctx, nodeAddr, nodeID, "still-own")
+	require.NoError(t, err)
+	assert.Equal(t, uint8(vlessVersion), ack)
+	assert.Equal(t, "still-own", <-payloads)
+}
+
+func TestSharedListenerShutdownClosesEmptyOpenShare(t *testing.T) {
+	port := reserveFreePort(t)
+
+	cfg := testXRayConfig()
+	cfg.BaseListenPort = port
+	cfg.MaxListenPort = port
+
+	server, err := NewServer(&cfg, func(net.Conn) {})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+
+	require.NoError(t, server.EnsureSharedListener(ctx))
+	require.NoError(t, server.Shutdown(ctx))
+
+	_, err = (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", cfg.ListenAddr, port))
+	require.Error(t, err, "shutdown must close the open shared listener")
 }

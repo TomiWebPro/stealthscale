@@ -629,3 +629,100 @@ func TestVLESSNodeOverrideSamePortAddressRebind(t *testing.T) {
 	require.ErrorAs(t, err, &netErr)
 	assert.True(t, netErr.Timeout(), "in-flight connection must keep its deadline across the address-only rebind")
 }
+
+// TestSharedRealityFrontServesControlPlaneAndVLESS verifies that the open
+// shared Reality listener serves the control plane over the same TLS front:
+// after the Reality handshake, HTTP requests (discovery /key, WebUI API) are
+// dispatched to the control router while VLESS connections still reach the
+// node transport. Without Reality authentication the listener stays a decoy.
+func TestSharedRealityFrontServesControlPlaneAndVLESS(t *testing.T) {
+	destAddr, closeDest := startLocalRealityDestReality(t)
+	defer closeDest()
+	primeRealityLensForTest(destAddr)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	sharedPort := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	ts := NewServer(t, WithXRayReality("127.0.0.1", sharedPort, sharedPort, destAddr))
+	user := ts.CreateUser(t, "shared-front-user")
+	nv := ts.CreateRegisteredNode(t, user, "shared-front-node")
+	nodeID := nv.ID()
+	apiKey := ts.CreateAPIKey(t, nil)
+
+	ts.StartXRay(t)
+
+	realityCfg := ts.Cfg.XRay.Reality
+	vlessCfg := &xray.VLESSConfig{
+		ID:        xray.NodeUUID(nodeID, ts.Cfg.XRay.Secret),
+		Address:   "127.0.0.1",
+		Port:      sharedPort,
+		Security:  "reality_xtls",
+		Timeout:   5 * time.Second,
+		Dest:      destAddr,
+		FP:        "chrome",
+		PublicKey: realityCfg.PublicKey,
+		ShortID:   realityCfg.ShortID,
+		SpiderX:   "/",
+	}
+
+	httpClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return xray.DialRealityTLS(ctx, vlessCfg)
+			},
+			DisableKeepAlives: true,
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	// /key discovery is reachable through the shared Reality front.
+	keyResp, err := httpClient.Get(
+		fmt.Sprintf("https://ctl.example.com/key?v=%d", tailcfg.CurrentCapabilityVersion),
+	)
+	require.NoError(t, err)
+
+	var keyBody tailcfg.OverTLSPublicKeyResponse
+	require.NoError(t, json.NewDecoder(keyResp.Body).Decode(&keyBody))
+	require.NoError(t, keyResp.Body.Close())
+	require.Equal(t, http.StatusOK, keyResp.StatusCode)
+	require.Equal(t, ts.App.NoisePublicKey(), keyBody.PublicKey)
+
+	// The WebUI API is reachable on the same front and still enforces its API
+	// key under enforce_control.
+	unauthResp, err := httpClient.Get(
+		fmt.Sprintf("https://ctl.example.com/web/api/vless/%d", nodeID),
+	)
+	require.NoError(t, err)
+	require.NoError(t, unauthResp.Body.Close())
+	require.Equal(t, http.StatusUnauthorized, unauthResp.StatusCode)
+
+	req, err := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodGet,
+		fmt.Sprintf("https://ctl.example.com/web/api/vless/%d", nodeID),
+		nil,
+	)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	apiResp, err := httpClient.Do(req)
+	require.NoError(t, err)
+
+	var endpoint map[string]any
+	require.NoError(t, json.NewDecoder(apiResp.Body).Decode(&endpoint))
+	require.NoError(t, apiResp.Body.Close())
+	require.Equal(t, http.StatusOK, apiResp.StatusCode)
+	assert.InDelta(t, sharedPort, endpoint["port"], 0)
+	assert.Equal(t, xray.NodeUUID(nodeID, ts.Cfg.XRay.Secret), endpoint["uuid"])
+
+	// VLESS still works on the same shared listener.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	vlessConn, err := xray.DialVLESS(ctx, vlessCfg)
+	require.NoError(t, err)
+	require.NoError(t, vlessConn.Close())
+}

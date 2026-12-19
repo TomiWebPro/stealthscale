@@ -98,7 +98,7 @@ func TestFetchVLESSURIFetchesEndpointFromWebUIAPI(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	got, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "test-api-key", false)
+	got, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "test-api-key", false, nil)
 	require.NoError(t, err)
 	assert.Equal(t, uri, got)
 	assert.Equal(t, "/web/api/vless/1", gotPath)
@@ -116,7 +116,7 @@ func TestFetchVLESSURINoAPIKeySendsNoAuthHeader(t *testing.T) {
 
 	srv := vlessEndpointFixture(t, uri, http.StatusOK, &gotAuth)
 
-	got, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "", false)
+	got, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "", false, nil)
 	require.NoError(t, err)
 	assert.Equal(t, uri, got)
 	assert.Empty(t, gotAuth)
@@ -131,7 +131,7 @@ func TestFetchVLESSURINoAPIKeySendsNoAuthHeader(t *testing.T) {
 func TestFetchVLESSURIUnauthorized(t *testing.T) {
 	srv := vlessEndpointFixture(t, "", http.StatusUnauthorized, nil)
 
-	_, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "", false)
+	_, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "", false, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "HTTP 401")
 	assert.Contains(t, err.Error(), "--api-key")
@@ -143,7 +143,7 @@ func TestFetchVLESSURIUnauthorized(t *testing.T) {
 func TestFetchVLESSURIMissingURI(t *testing.T) {
 	srv := vlessEndpointFixture(t, "", http.StatusOK, nil)
 
-	_, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "", false)
+	_, err := fetchVLESSURI(context.Background(), srv.URL, types.NodeID(1), "", false, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no VLESS URI")
 }

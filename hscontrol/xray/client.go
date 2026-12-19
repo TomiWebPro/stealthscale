@@ -61,6 +61,79 @@ func DialVLESS(ctx context.Context, cfg *VLESSConfig) (net.Conn, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+
+	conn, timeout, err := dialVLESSConn(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Write VLESS header.
+	if err := WriteVLESSRequest(conn, cfg.ID); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	// Await server ack (single version byte). The effective
+	// timeout — cfg.Timeout (10s when unset) tightened by any
+	// context deadline — bounds the wait. Reading cfg.Timeout
+	// directly would let a URI-carried long timeout outlive
+	// the caller's budget on a silent endpoint.
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("reading VLESS ack from %s: %w", net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port)), err)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	if ack[0] != vlessVersion {
+		conn.Close()
+		return nil, fmt.Errorf("unexpected VLESS version %d from %s", ack[0], net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port)))
+	}
+	return conn, nil
+}
+
+// DialRealityTLS opens a TLS connection authenticated with Reality using the
+// Reality parameters in cfg, without writing a VLESS header. It is used to
+// reach control-plane HTTP endpoints served behind the same shared Reality
+// front as the VLESS listener. It fails closed unless cfg.Security is
+// reality_xtls (or its "reality" alias) and cfg.PublicKey is set.
+func DialRealityTLS(ctx context.Context, cfg *VLESSConfig) (net.Conn, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("nil VLESS config")
+	}
+	sec := cfg.Security
+	if sec == "reality" || sec == "" {
+		sec = "reality_xtls"
+	}
+	if sec != "reality_xtls" {
+		return nil, fmt.Errorf("DialRealityTLS requires reality_xtls security, got %q", cfg.Security)
+	}
+	// A front-only config (control-plane discovery) deliberately has no node
+	// UUID, so validate the transport rather than the node identity. Normalise
+	// the security alias on a copy so dialVLESSConn sees reality_xtls without
+	// mutating the caller's config.
+	norm := *cfg
+	norm.Security = "reality_xtls"
+	if err := norm.validateTransport(); err != nil {
+		return nil, err
+	}
+	conn, _, err := dialVLESSConn(ctx, &norm)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// dialVLESSConn dials the TCP endpoint and applies the configured transport
+// security (plain TCP, uTLS, or Reality) without performing the VLESS
+// handshake. It returns the wrapped connection and the effective timeout for
+// the subsequent VLESS header exchange.
+func dialVLESSConn(ctx context.Context, cfg *VLESSConfig) (net.Conn, time.Duration, error) {
+	if cfg == nil {
+		return nil, 0, fmt.Errorf("nil VLESS config")
+	}
+	if err := cfg.validateTransport(); err != nil {
+		return nil, 0, err
+	}
 	addr := net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port))
 	// Use timeout from config if set, otherwise 10s.
 	timeout := cfg.Timeout
@@ -77,7 +150,7 @@ func DialVLESS(ctx context.Context, cfg *VLESSConfig) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("dialling VLESS %s: %w", addr, err)
+		return nil, 0, fmt.Errorf("dialling VLESS %s: %w", addr, err)
 	}
 	// If security requires TLS, wrap before VLESS header.
 	sec := cfg.Security
@@ -120,7 +193,7 @@ func DialVLESS(ctx context.Context, cfg *VLESSConfig) (net.Conn, error) {
 		_ = uconn.SetDeadline(time.Now().Add(timeout))
 		if err := uconn.HandshakeContext(ctx); err != nil {
 			conn.Close()
-			return nil, fmt.Errorf("%s handshake for VLESS %s: %w", sec, addr, err)
+			return nil, 0, fmt.Errorf("%s handshake for VLESS %s: %w", sec, addr, err)
 		}
 		_ = uconn.SetDeadline(time.Time{})
 		conn = uconn
@@ -130,19 +203,19 @@ func DialVLESS(ctx context.Context, cfg *VLESSConfig) (net.Conn, error) {
 		// and no HMAC check would leak UUID to a MITM with any cert for SNI.
 		if cfg.PublicKey == "" {
 			conn.Close()
-			return nil, fmt.Errorf("reality_xtls requires pbk (public key) — refusing to downgrade to plain uTLS (would leak UUID to MITM); got empty PublicKey for %s", addr)
+			return nil, 0, fmt.Errorf("reality_xtls requires pbk (public key) — refusing to downgrade to plain uTLS (would leak UUID to MITM); got empty PublicKey for %s", addr)
 		}
 		pubBytes, err := hex.DecodeString(cfg.PublicKey)
 		if err != nil || len(pubBytes) != 32 {
 			conn.Close()
-			return nil, fmt.Errorf("reality_xtls: invalid public key %q: %w", cfg.PublicKey, err)
+			return nil, 0, fmt.Errorf("reality_xtls: invalid public key %q: %w", cfg.PublicKey, err)
 		}
 		var shortIdBytes []byte
 		if cfg.ShortID != "" {
 			b, err := hex.DecodeString(cfg.ShortID)
 			if err != nil {
 				conn.Close()
-				return nil, fmt.Errorf("reality_xtls: invalid shortId %q: %w", cfg.ShortID, err)
+				return nil, 0, fmt.Errorf("reality_xtls: invalid shortId %q: %w", cfg.ShortID, err)
 			}
 			shortIdBytes = b
 		}
@@ -164,7 +237,7 @@ func DialVLESS(ctx context.Context, cfg *VLESSConfig) (net.Conn, error) {
 		rConn, err := RealityUClient(conn, rcfg, ctx)
 		if err != nil {
 			conn.Close()
-			return nil, fmt.Errorf("reality_xtls handshake for VLESS %s: %w", addr, err)
+			return nil, 0, fmt.Errorf("reality_xtls handshake for VLESS %s: %w", addr, err)
 		}
 		_ = rConn.SetDeadline(time.Time{})
 		conn = rConn
@@ -172,31 +245,9 @@ func DialVLESS(ctx context.Context, cfg *VLESSConfig) (net.Conn, error) {
 		// plain TCP, no TLS
 	default:
 		conn.Close()
-		return nil, fmt.Errorf("unsupported VLESS security %q", cfg.Security)
+		return nil, 0, fmt.Errorf("unsupported VLESS security %q", cfg.Security)
 	}
-
-	// Write VLESS header.
-	if err := WriteVLESSRequest(conn, cfg.ID); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	// Await server ack (single version byte). The effective
-	// timeout — cfg.Timeout (10s when unset) tightened by any
-	// context deadline — bounds the wait. Reading cfg.Timeout
-	// directly would let a URI-carried long timeout outlive
-	// the caller's budget on a silent endpoint.
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	var ack [1]byte
-	if _, err := io.ReadFull(conn, ack[:]); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("reading VLESS ack from %s: %w", addr, err)
-	}
-	_ = conn.SetReadDeadline(time.Time{})
-	if ack[0] != vlessVersion {
-		conn.Close()
-		return nil, fmt.Errorf("unexpected VLESS version %d from %s", ack[0], addr)
-	}
-	return conn, nil
+	return conn, timeout, nil
 }
 
 // fpToClientHelloID maps a uTLS fingerprint name to a utls ClientHelloID.

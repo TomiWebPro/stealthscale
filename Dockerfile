@@ -2,7 +2,7 @@
 # This is the canonical image for manual `docker build` (goreleaser `kos` uses ko+distroless).
 # The image is intentionally close to Dockerfile.integration but without the delve debugger
 # and with a production-oriented runtime (non-root `stealthscale` user, volume declarations,
-# healthcheck, and the full VLESS port range).
+# healthcheck, and the shared VLESS+Reality `:443` endpoint).
 
 FROM docker.io/golang:1.26.7-trixie AS builder
 ARG VERSION=dev
@@ -28,10 +28,11 @@ COPY --from=builder /out/stscale /usr/local/bin/stscale
 RUN ln -sf /usr/local/bin/stscale /usr/local/bin/stealthscale
 
 # Persisted state: sqlite DB, noise key, derp key, and .xray_secret (Reality identity).
-# Mount /var/lib/stealthscale as a volume so the per-node VLESS UUID/ports stay stable.
+# Mount /var/lib/stealthscale as a volume so the VLESS UUID, Reality identity and
+# database stay stable across restarts.
 VOLUME ["/var/lib/stealthscale", "/etc/stealthscale"]
 
-EXPOSE 8080/tcp 9090/tcp 3478/udp 10001-10100/tcp
+EXPOSE 443/tcp 8080/tcp 9090/tcp 3478/udp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/stscale", "health"]
 

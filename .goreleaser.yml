@@ -113,7 +113,7 @@ nfpms:
 # Docker images via ko (distroless) — enabled for alpha.4 (full docker compatibility).
 # Produces ghcr.io/tomiwebpro/stealthscale:{tag,unstable/stable,latest,sha} and :debug variants.
 # The base image is distroless (no shell in :latest, busybox in :debug). The binary is /ko-app/stscale.
-# Expose ports 8080 (control), 9090 (metrics), 3478/udp (STUN), 10001-10100 (VLESS Reality).
+# Expose 443/tcp (shared VLESS Reality listener), 8080 (control), 9090 (metrics), 3478/udp (STUN).
 kos:
   - id: ghcr
     repositories:

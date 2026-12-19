@@ -41,7 +41,7 @@ GOOS=windows GOARCH=amd64 go build -o stscale.exe ./cmd/stealthscale
 
 ## Docker (distroless via goreleaser kos + standalone Dockerfile)
 
-- `Dockerfile` — production image (debian-trixie-slim, `stscale` + `stealthscale` symlink, volumes `/var/lib/stealthscale` + `/etc/stealthscale`, ports `8080`, `9090`, `3478/udp`, `10001-10100`, HEALTHCHECK `stscale health`).
+- `Dockerfile` — production image (debian-trixie-slim, `stscale` + `stealthscale` symlink, volumes `/var/lib/stealthscale` + `/etc/stealthscale`, ports `443/tcp` (shared VLESS+Reality), `8080`, `9090`, `3478/udp`, HEALTHCHECK `stscale health`).
 - `Dockerfile.integration` / `Dockerfile.integration-ci` — integration test images (debian-slim with `delve`, same volumes/ports/healthcheck for CI).
 - `goreleaser` `kos` builds `ghcr.io/tomiwebpro/stealthscale` for `linux/amd64` + `linux/arm64` (distroless `base-debian13` + `:debug` variant with busybox) with tags `latest`/`stable`/`unstable`/`v0.0.1-alpha.4`/`sha-*` (prerelease → `unstable`, stable → `latest+stable`).
 
@@ -49,7 +49,7 @@ GOOS=windows GOARCH=amd64 go build -o stscale.exe ./cmd/stealthscale
 # From GHCR (goreleaser kos)
 docker run --name stscale --detach --read-only --tmpfs /var/run/stealthscale \
   --volume "$(pwd)/config:/etc/stealthscale:ro" --volume "$(pwd)/lib:/var/lib/stealthscale" \
-  --publish 8080:8080 --publish 9090:9090 --publish 10001-10100:10001-10100 --publish 3478:3478/udp \
+  --publish 443:443 --publish 8080:8080 --publish 9090:9090 --publish 3478:3478/udp \
   ghcr.io/tomiwebpro/stealthscale:v0.0.1-alpha.4 serve
 docker exec stscale stscale health
 docker logs stscale

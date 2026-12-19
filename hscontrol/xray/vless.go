@@ -48,18 +48,18 @@ func hmacSum(secret, label string) []byte {
 
 // VLESSConfig represents the configuration for a VLESS endpoint.
 type VLESSConfig struct {
-	ID         string        `json:"id"`                   // UUID for authentication
-	Network    string        `json:"network"`              // Network type (tcp, ws, etc.)
-	Address    string        `json:"address"`              // Listen address
-	Port       int           `json:"port"`                 // Listen port
-	Security   string        `json:"security"`             // Security setting (none, tls, xtls)
-	Alpn       string        `json:"alpn,omitempty"`       // ALPN for TLS
-	Timeout    time.Duration `json:"timeout,omitempty"`    // Connection timeout
-	Dest       string        `json:"dest,omitempty"`       // Reality decoy destination (host:port)
-	FP         string        `json:"fp,omitempty"`         // uTLS fingerprint to mimic
-	PublicKey  string        `json:"pbk,omitempty"`        // Reality public key (hex)
-	ShortID    string        `json:"sid,omitempty"`        // Reality short id (hex)
-	SpiderX    string        `json:"spider_x,omitempty"`   // Reality spiderX path
+	ID        string        `json:"id"`                 // UUID for authentication
+	Network   string        `json:"network"`            // Network type (tcp, ws, etc.)
+	Address   string        `json:"address"`            // Listen address
+	Port      int           `json:"port"`               // Listen port
+	Security  string        `json:"security"`           // Security setting (none, tls, xtls)
+	Alpn      string        `json:"alpn,omitempty"`     // ALPN for TLS
+	Timeout   time.Duration `json:"timeout,omitempty"`  // Connection timeout
+	Dest      string        `json:"dest,omitempty"`     // Reality decoy destination (host:port)
+	FP        string        `json:"fp,omitempty"`       // uTLS fingerprint to mimic
+	PublicKey string        `json:"pbk,omitempty"`      // Reality public key (hex)
+	ShortID   string        `json:"sid,omitempty"`      // Reality short id (hex)
+	SpiderX   string        `json:"spider_x,omitempty"` // Reality spiderX path
 }
 
 // NewVLESSConfig creates a default VLESS configuration.
@@ -74,11 +74,21 @@ func NewVLESSConfig(id, address string, port int) *VLESSConfig {
 	}
 }
 
-// Validate checks if the VLESS configuration is valid.
+// Validate checks if the VLESS configuration is valid, including the
+// node UUID. Use validateTransport for transport-only configs that do not
+// carry a node UUID (for example the shared front used for control-plane
+// discovery).
 func (c *VLESSConfig) Validate() error {
 	if c.ID == "" {
 		return fmt.Errorf("id is required")
 	}
+
+	return c.validateTransport()
+}
+
+// validateTransport checks the address, port and security variant without
+// requiring a VLESS node UUID.
+func (c *VLESSConfig) validateTransport() error {
 	if c.Address == "" {
 		return fmt.Errorf("address is required")
 	}
@@ -95,6 +105,7 @@ func (c *VLESSConfig) Validate() error {
 	default:
 		return fmt.Errorf("invalid security mode: %s", c.Security)
 	}
+
 	return nil
 }
 

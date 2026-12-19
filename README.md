@@ -88,8 +88,8 @@ cp config-example.yaml /etc/stealthscale/config.yaml
 #   xray:
 #     enabled: true
 #     security: reality_xtls
-#     listen_port: 10001
-#     max_listen_port: 10100
+#     listen_port: 443
+#     max_listen_port: 443
 ```
 
 ### 3. Run
