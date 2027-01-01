@@ -59,8 +59,9 @@ func TestDockerfileProduction(t *testing.T) {
 	assert.Contains(t, text, "ln -sf", "Dockerfile must create stealthscale symlink for compat")
 	assert.Contains(t, text, "HEALTHCHECK", "Dockerfile must have HEALTHCHECK with stscale health")
 	assert.Contains(t, text, "443/tcp", "Dockerfile must expose the shared VLESS+Reality port 443")
-	assert.Contains(t, text, "8080", "Dockerfile must expose 8080")
-	assert.Contains(t, text, "9090", "Dockerfile must expose 9090")
+	assert.NotContains(t, text, "EXPOSE 443/tcp 8080/tcp", "Dockerfile must not publicly expose un-stealthed control/metrics ports")
+	assert.NotContains(t, text, "9090/tcp", "Dockerfile must not publicly expose metrics port 9090")
+	assert.NotContains(t, text, "3478/udp", "Dockerfile must not publicly expose STUN port 3478")
 	assert.Contains(t, text, "VOLUME", "Dockerfile must declare VOLUME for /var/lib/stealthscale")
 	assert.Contains(t, text, "/var/lib/stealthscale", "Dockerfile must handle persistent state")
 }

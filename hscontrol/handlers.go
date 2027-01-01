@@ -160,14 +160,25 @@ var (
 		count int
 		reset time.Time
 	}{}
-	verifyRateLimit = 10 // requests per minute per IP
-	verifyRateWindow = time.Minute
+	verifyRateLimit     = 10 // requests per minute per IP
+	verifyRateWindow    = time.Minute
+	verifyRateMaxEntry  = 4096
 )
 
 func isVerifyRateLimited(ip string) bool {
 	verifyRateMu.Lock()
 	defer verifyRateMu.Unlock()
 	now := time.Now()
+	if len(verifyRateSeen) >= verifyRateMaxEntry {
+		for k, v := range verifyRateSeen {
+			if now.After(v.reset) {
+				delete(verifyRateSeen, k)
+			}
+		}
+		if len(verifyRateSeen) >= verifyRateMaxEntry {
+			return true
+		}
+	}
 	e, ok := verifyRateSeen[ip]
 	if !ok || now.After(e.reset) {
 		verifyRateSeen[ip] = struct {

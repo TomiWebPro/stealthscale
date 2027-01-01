@@ -31,7 +31,7 @@ jobs:
       - name: Test stealth
         run: |
           set -o pipefail
-          go test -timeout 10m -race -short -count=1 -v ./hscontrol/stealth ./hscontrol/xray ./hscontrol/derp
+          go test -timeout 10m -race -short -count=1 -v ./hscontrol/stealth ./hscontrol/xray ./hscontrol/derp ./hscontrol/webui
       - name: Vet
         run: go vet ./...
       - name: Check deb packaging
@@ -62,6 +62,61 @@ jobs:
           grep -q "/usr/local/bin/stscale serve" integration/hsic/hsic.go || (echo "hsic entrypoint must use stscale" && exit 1)
           go test -run TestDocker -count=1 -v ./hscontrol -v
           echo "docker compatibility checks ok"
+
+  stealth-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.7'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Static attack-surface audit
+        run: python3 scripts/stealth_audit.py
+      - name: Dynamic attack-surface & Reality routing tests (race)
+        run: |
+          set -o pipefail
+          go test -timeout 10m -race -count=1 -v ./hscontrol/xray -run 'TestVision|TestDecoy|TestTUN'
+          go test -timeout 10m -race -count=1 -v ./hscontrol -run 'TestStealthAudit'
+          go test -timeout 10m -race -count=1 -v ./hscontrol/servertest -run 'TestStealthAudit|TestVLESSReality|TestVLESSProxy|TestDERP'
+      - name: Vulnerability scan (govulncheck)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./... || echo "WARNING: govulncheck reported advisories (review above)"
+
+  ui-golden:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.7'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Ensure Chromium and deterministic fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-dejavu-core >/dev/null
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            sudo apt-get install -y -qq chromium >/dev/null || sudo apt-get install -y -qq chromium-browser >/dev/null
+          fi
+      - name: Reproduce fake-UI PNG renders and verify SHA-256 digests
+        run: |
+          set -o pipefail
+          python3 scripts/ui_golden.py --self-check-repro --write-manifest ui_golden_sha256.txt
+          # Verify against committed Linux golden manifest when present.
+          if [ -f hscontrol/webui/testdata/ui_golden_linux.sha256 ]; then
+            python3 scripts/ui_golden.py --verify --manifest hscontrol/webui/testdata/ui_golden_linux.sha256
+          fi
+      - name: Upload SHA-256 manifest only (never PNG images)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-golden-sha256
+          path: ui_golden_sha256.txt
+          if-no-files-found: error
 
   cross-build:
     runs-on: ubuntu-latest
@@ -160,7 +215,7 @@ jobs:
         run: |
           set -o pipefail
           echo "Starting stealthscale container..."
-          docker run --rm -d --name stealthscale-smoke -p 18080:8080 -p 19090:9090 stealthscale:test || (docker logs stealthscale-smoke 2>&1 || true; exit 1)
+          docker run --rm -d --name stealthscale-smoke -e STEALTHSCALE_LISTEN_ADDR=0.0.0.0:8080 -e STEALTHSCALE_METRICS_LISTEN_ADDR=127.0.0.1:9090 -p 18080:8080 stealthscale:test || (docker logs stealthscale-smoke 2>&1 || true; exit 1)
           echo "Waiting for health endpoint (up to 30s)..."
           set +e
           HEALTH_OK=0

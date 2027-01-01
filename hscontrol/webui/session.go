@@ -22,12 +22,15 @@ type webSession struct {
 	expiresAt time.Time
 }
 
-func isSecureRequest(r *http.Request) bool {
+// isSecureRequest reports whether session cookies should carry the Secure flag.
+// It uses the actual TLS connection state or an explicit config-derived flag
+// (server_url starts with https://) and never trusts a spoofable
+// X-Forwarded-Proto request header.
+func isSecureRequest(r *http.Request, forceSecure ...bool) bool {
 	if r.TLS != nil {
 		return true
 	}
-
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	return len(forceSecure) > 0 && forceSecure[0]
 }
 
 func signWebSession(username string, expUnix int64, passwordHash []byte) string {
@@ -40,7 +43,7 @@ func signWebSession(username string, expUnix int64, passwordHash []byte) string 
 	return userEnc + "." + strconv.FormatInt(expUnix, 10) + "." + sig
 }
 
-func issueWebSessionCookie(w http.ResponseWriter, r *http.Request, cred *types.WebCredential) {
+func issueWebSessionCookie(w http.ResponseWriter, r *http.Request, cred *types.WebCredential, forceSecure ...bool) {
 	if cred == nil || len(cred.PasswordHash) == 0 {
 		return
 	}
@@ -56,11 +59,11 @@ func issueWebSessionCookie(w http.ResponseWriter, r *http.Request, cred *types.W
 		MaxAge:   int(webSessionTTL.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecureRequest(r),
+		Secure:   isSecureRequest(r, forceSecure...),
 	})
 }
 
-func clearWebSessionCookie(w http.ResponseWriter, r *http.Request) {
+func clearWebSessionCookie(w http.ResponseWriter, r *http.Request, forceSecure ...bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     webSessionCookieName,
 		Value:    "",
@@ -69,7 +72,7 @@ func clearWebSessionCookie(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecureRequest(r),
+		Secure:   isSecureRequest(r, forceSecure...),
 	})
 }
 

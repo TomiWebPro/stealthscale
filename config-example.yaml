@@ -73,7 +73,7 @@ prefixes:
   #   IP. A best-effort approach is used and StealthScale might leave holes in the
   #   IP range or fill up existing holes in the IP range.
   # - random: assigns the next free IP from a pseudo-random IP generator (crypto/rand).
-  allocation: sequential
+  allocation: random
 
 # XRay/VLESS transport (StealthScale)
 #
@@ -137,22 +137,46 @@ xray:
   # Only with reality_xtls.
   reality:
     dest: "www.cloudflare.com:443"
-    # SNI values that pass Reality verification. Both decoys are included so a
-    # client can present either SNI and still pass. Empty (default) is expanded
-    # to [www.cloudflare.com, www.microsoft.com, cloudflare.com, microsoft.com].
+    # SNI values that pass Reality verification. MUST match hosts actually
+    # served by `dest` — mixing unrelated domains (e.g. www.microsoft.com
+    # with www.cloudflare.com) leaks an SNI-mismatch alert to active probes.
     server_names:
       - www.cloudflare.com
-      - www.microsoft.com
       - cloudflare.com
-      - microsoft.com
     private_key: ""
+    # Prefer a 0600 file on multi-user hosts (mutually exclusive with private_key).
+    private_key_path: ""
     public_key: ""
     # short_id and short_ids / spider_x are auto-derived from the per-server
-    # secret (xray.secret / .xray_secret) if left empty. short_ids may contain
-    # multiple entries (e.g. ["", "0123456789ab"]) — "" allows an empty shortId.
+    # secret (xray.secret / xray.secret_path / .xray_secret) if left empty.
+    # Empty or all-zero short IDs are rejected when xray.stealth.enforce=true.
     short_id: ""
     short_ids: []
     spider_x: "/"
+    # Allowed clock skew on Reality ClientHello timestamps (replay resistance).
+    max_time_diff: 2m
+    # Route all server-to-decoy egress (MirrorConn, ProbeRealityDest, and
+    # post-handshake NewSessionTicket record priming) through an upstream proxy
+    # (socks5://, socks5h://, http://, or https://) so the server IP never dials
+    # `dest` directly. socks5h:// also resolves `dest` remotely at the proxy.
+    decoy_proxy: ""
+    # Fail closed if decoy_proxy is unset or unreachable (zero direct egress).
+    require_decoy_proxy: false
+
+  # When true, only registered node UUIDs are accepted on the shared :443
+  # listener (disables unknown-UUID bootstrap acceptance).
+  strict_uuid: false
+
+  # Optional exit-node tunneling so registered nodes can route TCP and DNS
+  # traffic via `stscale proxy` or `stscale up --socks-addr ...` over
+  # VLESS+Reality. Disabled by default; blocks loopback/private/link-local
+  # destinations (SSRF protection) unless allow_private is explicitly true.
+  exit_node:
+    enabled: false
+    allow_private: false
+    allow_dns: true
+    dns_upstream: "https://cloudflare-dns.com/dns-query"
+    dial_timeout: 10s
 
   # Stealth: gate DERP fallback on stealth verification (fail-closed if stealth unsatisfied)
   stealth:
@@ -249,7 +273,8 @@ derp:
   update_frequency: 3h
 
 # Disables the automatic check for stealthscale updates on startup
-disable_check_updates: false
+# Default is true so StealthScale never phones GitHub unless opted in.
+disable_check_updates: true
 
 # Node lifecycle configuration.
 node:
@@ -384,6 +409,9 @@ log:
   # Output formatting for logs: text or json
   format: text
 
+  # Redact client IP addresses from HTTP/Noise/VLESS request logs (default: true).
+  redact_client_ips: true
+
 ## Policy
 # StealthScale supports a wide range of Tailscale policy features such as ACLs and
 # Grants. Please have a look at their docs to better understand the concepts:
@@ -435,10 +463,8 @@ dns:
   # List of DNS servers to expose to clients.
   nameservers:
     global:
-      - 1.1.1.1
-      - 1.0.0.1
-      - 2606:4700:4700::1111
-      - 2606:4700:4700::1001
+      # Prefer encrypted DNS (DoH) over plaintext UDP/53 resolvers.
+      - https://cloudflare-dns.com/dns-query
 
       # NextDNS (see https://tailscale.com/docs/integrations/nextdns).
       # "abc123" is example NextDNS ID, replace with yours.

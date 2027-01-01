@@ -32,7 +32,10 @@ RUN ln -sf /usr/local/bin/stscale /usr/local/bin/stealthscale
 # database stay stable across restarts.
 VOLUME ["/var/lib/stealthscale", "/etc/stealthscale"]
 
-EXPOSE 443/tcp 8080/tcp 9090/tcp 3478/udp
+# Only expose the shared VLESS+Reality listener (:443). Keep listen_addr
+# (127.0.0.1:8080), metrics_listen_addr (127.0.0.1:9090), and STUN private
+# unless you explicitly place them behind strict firewalling or Reality.
+EXPOSE 443/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/stscale", "health"]
 

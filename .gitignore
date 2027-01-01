@@ -71,3 +71,7 @@ package.json
 # OpenCode assistant config — local only
 opencode.jsonc
 .opencode/
+
+# Golden UI PNG renders are never committed — only SHA-256 manifests are stored
+ui_golden_out/
+ui_golden_sha256.txt

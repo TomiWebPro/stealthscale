@@ -1,21 +1,18 @@
 package derp
 
 import (
-	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
-	"hash/crc64"
 	"io"
-	"math/rand"
+	"math/big"
+	mrand "math/rand"
 	"net/http"
 	"net/url"
 	"os"
 	"reflect"
 	"slices"
 	"sync"
-	"time"
-
-	"github.com/spf13/viper"
 	"github.com/tomiwebpro/stealthscale/hscontrol/types"
 	"gopkg.in/yaml.v3"
 	"tailscale.com/tailcfg"
@@ -149,20 +146,24 @@ func shuffleDERPMap(dm *tailcfg.DERPMap) {
 	}
 }
 
-var crc64Table = crc64.MakeTable(crc64.ISO)
-
 var (
-	derpRandomInst *rand.Rand
+	derpRandomInst *mrand.Rand
 	derpRandomMu   sync.Mutex
 )
 
-func derpRandom() *rand.Rand {
+func derpRandom() *mrand.Rand {
 	derpRandomMu.Lock()
 	defer derpRandomMu.Unlock()
 
 	if derpRandomInst == nil {
-		seed := cmp.Or(viper.GetString("dns.base_domain"), time.Now().String())
-		derpRandomInst = rand.New(rand.NewSource(int64(crc64.Checksum([]byte(seed), crc64Table)))) //nolint:gosec // weak random is fine for DERP scrambling
+		// Seed from crypto/rand so relay ordering is not deterministically
+		// tied to dns.base_domain.
+		n, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+		seed := int64(1)
+		if err == nil {
+			seed = n.Int64()
+		}
+		derpRandomInst = mrand.New(mrand.NewSource(seed)) //nolint:gosec // crypto-seeded shuffle order
 	}
 
 	return derpRandomInst

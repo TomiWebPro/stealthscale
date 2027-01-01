@@ -37,6 +37,8 @@ install -m 0644 "$PLIST_SRC" "$PLIST_DST"
 echo "[*] Loading service"
 launchctl load "$PLIST_DST" || launchctl bootstrap system "$PLIST_DST" 2>/dev/null || true
 
-echo "[*] Done. Check logs with: log stream --predicate 'process == \"stscale\"' --info"
+echo "[*] Done. Open the WebUI to finish setup and generate a Magic String: http://127.0.0.1:8080/web"
+echo "[*] To join another network from this Mac, run: stscale join"
+echo "[*] Check logs with: log stream --predicate 'process == \"stscale\"' --info"
 echo "[*] Or: tail -f /Library/Logs/stealthscale/stealthscale.log"
 echo "[*] Manage with: sudo launchctl unload $PLIST_DST  |  sudo launchctl load $PLIST_DST"

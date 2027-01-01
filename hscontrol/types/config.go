@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -200,19 +201,41 @@ type XRayConfig struct {
 	Timeout time.Duration
 
 	// Reality holds XTLS-Reality parameters when Security == "reality_xtls".
-	// When unset, sensible defaults are used (dest = server_url host:443).
+	// When unset, sensible defaults are used (dest = www.cloudflare.com:443).
 	Reality RealityConfig
 
 	// UTLS fingerprint to mimic (chrome, firefox, safari, randomized, etc).
 	// Only effective with reality_xtls.
 	UTLSFingerprint string
 
-	// Stealth controls DERP fallback policy.
+	// Stealth controls DERP fallback and handshake enforcement policy.
 	Stealth StealthConfig
+
+	// ExitNode controls whether registered nodes may tunnel outbound TCP/DNS
+	// traffic through this coordinator over VLESS+Reality. Disabled by default.
+	ExitNode ExitNodeConfig
+
+	// StrictUUID disables unknown-UUID bootstrap acceptance on the shared
+	// listener so only registered node UUIDs receive a VLESS ack.
+	StrictUUID bool
 
 	// Secret is the per-server secret used to derive node endpoint UUIDs and
 	// ports. Populated by InitIdentity; do not set directly.
 	Secret string
+
+	// SecretPath optionally loads Secret from a 0600 file instead of inline YAML.
+	SecretPath string
+}
+
+// ExitNodeConfig controls server-side VLESS exit-node tunneling (TCP and
+// DNS-over-VLESS). Disabled by default; when enabled, private/loopback/link-local
+// destinations are blocked unless AllowPrivate is explicitly set.
+type ExitNodeConfig struct {
+	Enabled      bool          `mapstructure:"enabled"`
+	AllowPrivate bool          `mapstructure:"allow_private"`
+	AllowDNS     bool          `mapstructure:"allow_dns"`
+	DNSUpstream  string        `mapstructure:"dns_upstream"`
+	DialTimeout  time.Duration `mapstructure:"dial_timeout"`
 }
 
 // RealityConfig holds XTLS-Reality handshake parameters.
@@ -225,11 +248,16 @@ type RealityConfig struct {
 	Dest string `mapstructure:"dest"`
 
 	// ServerNames is the list of SNI values that pass Reality verification.
-	// Defaults to both decoys: www.microsoft.com and www.cloudflare.com (+ bare).
+	// Must match domains actually served by Dest to avoid SNI-mismatch
+	// active-probe leaks. Defaults to hosts matching Dest (e.g.
+	// [www.cloudflare.com, cloudflare.com] for www.cloudflare.com:443).
 	ServerNames []string `mapstructure:"server_names"`
 
 	// PrivateKey is the Reality private key (hex). If empty, auto-generated.
 	PrivateKey string `mapstructure:"private_key"`
+
+	// PrivateKeyPath optionally loads PrivateKey from a 0600 file instead of inline YAML.
+	PrivateKeyPath string `mapstructure:"private_key_path"`
 
 	// PublicKey is the derived public key for clients (hex, auto if empty).
 	PublicKey string `mapstructure:"public_key"`
@@ -245,6 +273,20 @@ type RealityConfig struct {
 
 	// SpiderX is the Reality spiderX path prefix.
 	SpiderX string `mapstructure:"spider_x"`
+
+	// MaxTimeDiff bounds the allowed clock skew on the Reality ClientHello
+	// timestamp (replay resistance). Defaults to 2m when unset.
+	MaxTimeDiff time.Duration `mapstructure:"max_time_diff"`
+
+	// DecoyProxy routes all server-to-decoy egress (MirrorConn,
+	// ProbeRealityDest, and post-handshake record priming) through an upstream
+	// socks5://, socks5h://, http://, or https:// proxy so the server's real IP
+	// never dials dest directly.
+	DecoyProxy string `mapstructure:"decoy_proxy"`
+
+	// RequireDecoyProxy fails closed at startup and on every decoy dial if
+	// DecoyProxy is unset or unreachable.
+	RequireDecoyProxy bool `mapstructure:"require_decoy_proxy"`
 }
 
 // StealthConfig gates DERP fallback on stealth verification.
@@ -270,6 +312,78 @@ type StealthConfig struct {
 	ProbeTimeout time.Duration `mapstructure:"probe_timeout"`
 }
 
+// DefaultServerNamesForDest derives SNI values consistent with dest so
+// Reality never advertises unrelated decoy domains that fail SNI checks
+// against the forwarded decoy server.
+func DefaultServerNamesForDest(dest string) []string {
+	d := strings.TrimSpace(dest)
+	if d == "" {
+		d = "www.cloudflare.com:443"
+	}
+	if strings.Contains(d, "://") {
+		if u, err := url.Parse(d); err == nil && u.Hostname() != "" {
+			d = u.Hostname()
+		}
+	}
+	host := d
+	if h, _, err := net.SplitHostPort(d); err == nil && h != "" {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return []string{"www.cloudflare.com", "cloudflare.com"}
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		// IP literal dest (local testing): keep standard decoy fallback name.
+		return []string{"www.cloudflare.com", "cloudflare.com"}
+	}
+	if strings.HasPrefix(host, "www.") && len(host) > 4 {
+		return []string{host, strings.TrimPrefix(host, "www.")}
+	}
+	return []string{host}
+}
+
+// ServerNameMatchesDest reports whether sni is plausibly served by destHost
+// (exact match, same host without/with "www.", or same parent domain).
+func ServerNameMatchesDest(dest, sni string) bool {
+	return serverNameMatchesDest(dest, sni)
+}
+
+// serverNameMatchesDest reports whether sni is plausibly served by destHost
+// (exact match, same host without/with "www.", or same parent domain).
+func serverNameMatchesDest(dest, sni string) bool {
+	d := strings.TrimSpace(dest)
+	if d == "" {
+		d = "www.cloudflare.com:443"
+	}
+	if strings.Contains(d, "://") {
+		if u, err := url.Parse(d); err == nil && u.Hostname() != "" {
+			d = u.Hostname()
+		}
+	}
+	destHost := d
+	if h, _, err := net.SplitHostPort(d); err == nil && h != "" {
+		destHost = h
+	}
+	destHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(destHost)), ".")
+	// Local/IP test destinations accept arbitrary test SNIs.
+	if _, err := netip.ParseAddr(destHost); err == nil || destHost == "localhost" {
+		return true
+	}
+	sn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(sni)), ".")
+	if sn == "" {
+		return false
+	}
+	if sn == destHost {
+		return true
+	}
+	baseDest := strings.TrimPrefix(destHost, "www.")
+	baseSNI := strings.TrimPrefix(sn, "www.")
+	if baseDest == baseSNI {
+		return true
+	}
+	return strings.HasSuffix(sn, "."+baseDest) || strings.HasSuffix(destHost, "."+baseSNI)
+}
 // realityHMAC returns the HMAC-SHA256 of label keyed by the server secret.
 func realityHMAC(secret, label string) []byte {
 	mac := hmac.New(sha256.New, []byte(secret))
@@ -302,12 +416,14 @@ func (x *XRayConfig) InitIdentity(stateDir string) error {
 		}
 		x.Reality.PrivateKey = hex.EncodeToString(priv)
 		x.Reality.PublicKey = hex.EncodeToString(pub)
+		clear(priv)
 	} else if x.Reality.PublicKey == "" {
 		priv, err := hex.DecodeString(x.Reality.PrivateKey)
 		if err != nil {
 			return fmt.Errorf("invalid reality private key: %w", err)
 		}
 		pub, err := deriveX25519Public(priv)
+		clear(priv)
 		if err != nil {
 			return fmt.Errorf("deriving reality public key: %w", err)
 		}
@@ -320,6 +436,7 @@ func (x *XRayConfig) InitIdentity(stateDir string) error {
 			sid = sid[:8]
 		}
 		x.Reality.ShortID = hex.EncodeToString(sid)
+		clear(sid)
 	}
 	// Normalise ShortIDs / ServerNames decoys (both microsoft+cloudflare).
 	if len(x.Reality.ShortIDs) == 0 && x.Reality.ShortID != "" {
@@ -331,19 +448,17 @@ func (x *XRayConfig) InitIdentity(stateDir string) error {
 	if len(x.Reality.ShortIDs) > 0 && x.Reality.ShortID == "" {
 		x.Reality.ShortID = x.Reality.ShortIDs[0]
 	}
-	if len(x.Reality.ServerNames) == 0 {
-		x.Reality.ServerNames = []string{
-			"www.cloudflare.com",
-			"www.microsoft.com",
-			"cloudflare.com",
-			"microsoft.com",
-		}
-	}
 	if x.Reality.Dest == "" {
 		x.Reality.Dest = "www.cloudflare.com:443"
 	}
+	if len(x.Reality.ServerNames) == 0 {
+		x.Reality.ServerNames = DefaultServerNamesForDest(x.Reality.Dest)
+	}
 	if x.Reality.SpiderX == "" {
 		x.Reality.SpiderX = "/"
+	}
+	if x.Reality.MaxTimeDiff <= 0 {
+		x.Reality.MaxTimeDiff = 2 * time.Minute
 	}
 
 	return nil
@@ -475,10 +590,11 @@ type TLSConfig struct {
 }
 
 type LetsEncryptConfig struct {
-	Listen        string
-	Hostname      string
-	CacheDir      string
-	ChallengeType string
+	Listen          string
+	Hostname        string
+	CacheDir        string
+	ChallengeType   string
+	AllowCTExposure bool
 }
 
 type PKCEConfig struct {
@@ -499,6 +615,8 @@ type OIDCConfig struct {
 	EmailVerifiedRequired      bool
 	UseExpiryFromToken         bool
 	PKCE                       PKCEConfig
+	AllowExternalInStealth     bool
+	ProxyURL                   string
 }
 
 type DERPConfig struct {
@@ -553,8 +671,9 @@ func (p *PolicyConfig) IsEmpty() bool {
 }
 
 type LogConfig struct {
-	Format string
-	Level  zerolog.Level
+	Format          string
+	Level           zerolog.Level
+	RedactClientIPs bool
 }
 
 // Tuning contains advanced performance tuning parameters for StealthScale.
@@ -740,9 +859,15 @@ func LoadConfig(path string, isFile bool) error {
 		viper.SetDefault("tls_letsencrypt_cache_dir", "/var/www/.cache")
 	}
 	viper.SetDefault("tls_letsencrypt_challenge_type", HTTP01ChallengeType)
+	viper.SetDefault("tls_letsencrypt_allow_ct_exposure", false)
+
+	viper.SetDefault("listen_addr", "127.0.0.1:8080")
+	viper.SetDefault("metrics_listen_addr", "127.0.0.1:9090")
+	viper.SetDefault("disable_check_updates", true)
 
 	viper.SetDefault("log.level", "info")
 	viper.SetDefault("log.format", TextLogFormat)
+	viper.SetDefault("log.redact_client_ips", true)
 
 	viper.SetDefault("dns.magic_dns", true)
 	viper.SetDefault("dns.base_domain", "")
@@ -785,6 +910,8 @@ func LoadConfig(path string, isFile bool) error {
 	viper.SetDefault("oidc.pkce.enabled", false)
 	viper.SetDefault("oidc.pkce.method", "S256")
 	viper.SetDefault("oidc.email_verified_required", true)
+	viper.SetDefault("oidc.allow_external_in_stealth", false)
+	viper.SetDefault("oidc.proxy_url", "")
 
 	viper.SetDefault("logtail.enabled", false)
 	viper.SetDefault("taildrop.enabled", true)
@@ -806,15 +933,22 @@ func LoadConfig(path string, isFile bool) error {
 	viper.SetDefault("xray.reality.dest", "www.cloudflare.com:443")
 	viper.SetDefault("xray.reality.server_names", []string{
 		"www.cloudflare.com",
-		"www.microsoft.com",
 		"cloudflare.com",
-		"microsoft.com",
 	})
 	viper.SetDefault("xray.reality.spider_x", "/")
+	viper.SetDefault("xray.reality.max_time_diff", "2m")
+	viper.SetDefault("xray.reality.decoy_proxy", "")
+	viper.SetDefault("xray.reality.require_decoy_proxy", false)
 	viper.SetDefault("xray.stealth.enforce", true)
 	viper.SetDefault("xray.stealth.enforce_control", true)
 	viper.SetDefault("xray.stealth.probe_interval", "30s")
 	viper.SetDefault("xray.stealth.probe_timeout", "5s")
+	viper.SetDefault("xray.strict_uuid", false)
+	viper.SetDefault("xray.exit_node.enabled", false)
+	viper.SetDefault("xray.exit_node.allow_private", false)
+	viper.SetDefault("xray.exit_node.allow_dns", true)
+	viper.SetDefault("xray.exit_node.dns_upstream", "https://cloudflare-dns.com/dns-query")
+	viper.SetDefault("xray.exit_node.dial_timeout", "10s")
 
 	viper.SetDefault("tuning.notifier_send_timeout", "800ms")
 	viper.SetDefault("tuning.batch_change_delay", "800ms")
@@ -998,12 +1132,59 @@ func validateServerConfig() error {
 			if viper.GetString("xray.cert_file") != "" || viper.GetString("xray.key_file") != "" {
 				errorText += "Fatal config error: xray.security=reality_xtls but cert_file/key_file are set — refusing silent downgrade to plain TLS; set security: tls explicitly to use certs or unset cert_file/key_file\n"
 			}
+			dest := viper.GetString("xray.reality.dest")
+			for _, sn := range viper.GetStringSlice("xray.reality.server_names") {
+				if !serverNameMatchesDest(dest, sn) {
+					errorText += fmt.Sprintf(
+						"Fatal config error: xray.reality.server_names entry %q does not match xray.reality.dest %q — mismatched SNIs expose the server to active probing\n",
+						sn,
+						dest,
+					)
+				}
+			}
+		} else if viper.GetBool("xray.stealth.enforce") {
+			errorText += fmt.Sprintf(
+				"Fatal config error: xray.stealth.enforce=true requires xray.security=reality_xtls (got %q) — refusing non-Reality transport\n",
+				security,
+			)
+		}
+		if viper.IsSet("xray.reality.max_time_diff") && viper.GetDuration("xray.reality.max_time_diff") < 0 {
+			errorText += "Fatal config error: xray.reality.max_time_diff must not be negative\n"
+		}
+		if viper.GetString("xray.secret") != "" && viper.GetString("xray.secret_path") != "" {
+			errorText += "Fatal config error: xray.secret and xray.secret_path are mutually exclusive\n"
+		}
+		if viper.GetString("xray.reality.private_key") != "" && viper.GetString("xray.reality.private_key_path") != "" {
+			errorText += "Fatal config error: xray.reality.private_key and xray.reality.private_key_path are mutually exclusive\n"
+		}
+		if viper.GetBool("xray.reality.require_decoy_proxy") && strings.TrimSpace(viper.GetString("xray.reality.decoy_proxy")) == "" {
+			errorText += "Fatal config error: xray.reality.require_decoy_proxy=true requires xray.reality.decoy_proxy to be set\n"
+		}
+		if viper.GetBool("xray.stealth.enforce") {
+			for _, sid := range viper.GetStringSlice("xray.reality.short_ids") {
+				if isZeroOrEmptyShortID(sid) {
+					errorText += "Fatal config error: xray.reality.short_ids must not contain empty or all-zero entries when xray.stealth.enforce=true\n"
+				}
+			}
+			if viper.IsSet("xray.reality.short_id") && isZeroOrEmptyShortID(viper.GetString("xray.reality.short_id")) {
+				errorText += "Fatal config error: xray.reality.short_id must not be empty or all-zero when xray.stealth.enforce=true\n"
+			}
+		}
+		if viper.GetBool("xray.stealth.enforce_control") {
+			if viper.GetString("tls_letsencrypt_hostname") != "" && !viper.GetBool("tls_letsencrypt_allow_ct_exposure") {
+				errorText += "Fatal config error: tls_letsencrypt_hostname publishes your domain in public Certificate Transparency logs; unset it and serve behind Reality :443, or explicitly set tls_letsencrypt_allow_ct_exposure=true\n"
+			}
+			if viper.GetString("oidc.issuer") != "" && !viper.GetBool("oidc.allow_external_in_stealth") {
+				errorText += "Fatal config error: oidc.issuer connects directly to an external IdP and redirects browsers outside Reality; unset it (use local/preauth/WebUI auth) or explicitly set oidc.allow_external_in_stealth=true (and consider oidc.proxy_url)\n"
+			}
 		}
 		// For postgres there is no local state dir to persist .xray_secret, so
-		// xray.secret must be set explicitly or the identity will change on
-		// every restart (breaking NodeUUID/NodePort/Reality keys).
-		if viper.GetString("database.type") == "postgres" && viper.GetString("xray.secret") == "" {
-			errorText += "Fatal config error: xray.secret is required when database.type is postgres (no local .xray_secret file); generate with 'openssl rand -hex 32' and set xray.secret\n"
+		// xray.secret (or xray.secret_path) must be set explicitly or the identity
+		// will change on every restart (breaking NodeUUID/NodePort/Reality keys).
+		if viper.GetString("database.type") == "postgres" &&
+			viper.GetString("xray.secret") == "" &&
+			viper.GetString("xray.secret_path") == "" {
+			errorText += "Fatal config error: xray.secret is required when database.type is postgres (or set xray.secret_path; no local .xray_secret file); generate with 'openssl rand -hex 32' and set xray.secret or xray.secret_path\n"
 		}
 	}
 
@@ -1103,7 +1284,8 @@ func tlsConfig() TLSConfig {
 			CacheDir: util.AbsolutePathFromConfigPath(
 				viper.GetString("tls_letsencrypt_cache_dir"),
 			),
-			ChallengeType: viper.GetString("tls_letsencrypt_challenge_type"),
+			ChallengeType:   viper.GetString("tls_letsencrypt_challenge_type"),
+			AllowCTExposure: viper.GetBool("tls_letsencrypt_allow_ct_exposure"),
 		},
 		CertPath: util.AbsolutePathFromConfigPath(
 			viper.GetString("tls_cert_path"),
@@ -1226,8 +1408,9 @@ func logConfig() LogConfig {
 	}
 
 	return LogConfig{
-		Format: logFormat,
-		Level:  logLevel,
+		Format:          logFormat,
+		Level:           logLevel,
+		RedactClientIPs: viper.GetBool("log.redact_client_ips"),
 	}
 }
 
@@ -1604,7 +1787,7 @@ func LoadServerConfig() (*Config, error) {
 		Addr:               viper.GetString("listen_addr"),
 		MetricsAddr:        viper.GetString("metrics_listen_addr"),
 		TrustedProxies:     trusted,
-		DisableUpdateCheck: false,
+		DisableUpdateCheck: viper.GetBool("disable_check_updates"),
 
 		PrefixV4:     prefix4,
 		PrefixV6:     prefix6,
@@ -1659,8 +1842,10 @@ func LoadServerConfig() (*Config, error) {
 			AllowedDomains:        viper.GetStringSlice("oidc.allowed_domains"),
 			AllowedUsers:          viper.GetStringSlice("oidc.allowed_users"),
 			AllowedGroups:         viper.GetStringSlice("oidc.allowed_groups"),
-			EmailVerifiedRequired: viper.GetBool("oidc.email_verified_required"),
-			UseExpiryFromToken:    viper.GetBool("oidc.use_expiry_from_token"),
+			EmailVerifiedRequired:  viper.GetBool("oidc.email_verified_required"),
+			UseExpiryFromToken:     viper.GetBool("oidc.use_expiry_from_token"),
+			AllowExternalInStealth: viper.GetBool("oidc.allow_external_in_stealth"),
+			ProxyURL:               viper.GetString("oidc.proxy_url"),
 			PKCE: PKCEConfig{
 				Enabled: viper.GetBool("oidc.pkce.enabled"),
 				Method:  viper.GetString("oidc.pkce.method"),
@@ -1694,13 +1879,17 @@ func LoadServerConfig() (*Config, error) {
 			Timeout:         viper.GetDuration("xray.timeout"),
 			UTLSFingerprint: viper.GetString("xray.utls_fingerprint"),
 			Reality: RealityConfig{
-				Dest:        viper.GetString("xray.reality.dest"),
-				ServerNames: viper.GetStringSlice("xray.reality.server_names"),
-				PrivateKey:  viper.GetString("xray.reality.private_key"),
-				PublicKey:   viper.GetString("xray.reality.public_key"),
-				ShortID:     viper.GetString("xray.reality.short_id"),
-				ShortIDs:    viper.GetStringSlice("xray.reality.short_ids"),
-				SpiderX:     viper.GetString("xray.reality.spider_x"),
+				Dest:              viper.GetString("xray.reality.dest"),
+				ServerNames:       viper.GetStringSlice("xray.reality.server_names"),
+				PrivateKey:        viper.GetString("xray.reality.private_key"),
+				PrivateKeyPath:    viper.GetString("xray.reality.private_key_path"),
+				PublicKey:         viper.GetString("xray.reality.public_key"),
+				ShortID:           viper.GetString("xray.reality.short_id"),
+				ShortIDs:          viper.GetStringSlice("xray.reality.short_ids"),
+				SpiderX:           viper.GetString("xray.reality.spider_x"),
+				MaxTimeDiff:       viper.GetDuration("xray.reality.max_time_diff"),
+				DecoyProxy:        viper.GetString("xray.reality.decoy_proxy"),
+				RequireDecoyProxy: viper.GetBool("xray.reality.require_decoy_proxy"),
 			},
 			Stealth: StealthConfig{
 				Enforce:        viper.GetBool("xray.stealth.enforce"),
@@ -1708,6 +1897,14 @@ func LoadServerConfig() (*Config, error) {
 				ProbeInterval:  viper.GetDuration("xray.stealth.probe_interval"),
 				ProbeTimeout:   viper.GetDuration("xray.stealth.probe_timeout"),
 			},
+			ExitNode: ExitNodeConfig{
+				Enabled:      viper.GetBool("xray.exit_node.enabled"),
+				AllowPrivate: viper.GetBool("xray.exit_node.allow_private"),
+				AllowDNS:     viper.GetBool("xray.exit_node.allow_dns"),
+				DNSUpstream:  viper.GetString("xray.exit_node.dns_upstream"),
+				DialTimeout:  viper.GetDuration("xray.exit_node.dial_timeout"),
+			},
+			StrictUUID: viper.GetBool("xray.strict_uuid"),
 		},
 
 		CLI: CLIConfig{
@@ -1740,10 +1937,30 @@ func LoadServerConfig() (*Config, error) {
 	}
 
 	// Initialise the per-server stealth secret and derive the Reality keypair /
-	// short id. The secret is persisted next to the database so VLESS endpoint
-	// UUIDs/ports stay stable across restarts while remaining uncomputable by
-	// an outsider without the secret.
+	// short id. File-based secrets (xray.secret_path / private_key_path) are
+	// enforced to have 0600-style permissions on POSIX and zeroized after read.
 	scfg.XRay.Secret = viper.GetString("xray.secret")
+	scfg.XRay.SecretPath = viper.GetString("xray.secret_path")
+	if scfg.XRay.SecretPath != "" {
+		if scfg.XRay.Secret != "" {
+			return nil, fmt.Errorf("xray.secret and xray.secret_path are mutually exclusive")
+		}
+		sec, err := readSecretFileStrict(scfg.XRay.SecretPath, "xray.secret_path")
+		if err != nil {
+			return nil, err
+		}
+		scfg.XRay.Secret = sec
+	}
+	if scfg.XRay.Reality.PrivateKeyPath != "" {
+		if scfg.XRay.Reality.PrivateKey != "" {
+			return nil, fmt.Errorf("xray.reality.private_key and xray.reality.private_key_path are mutually exclusive")
+		}
+		pk, err := readSecretFileStrict(scfg.XRay.Reality.PrivateKeyPath, "xray.reality.private_key_path")
+		if err != nil {
+			return nil, err
+		}
+		scfg.XRay.Reality.PrivateKey = pk
+	}
 	stateDir := ""
 	if scfg.Database.Type == "sqlite3" && scfg.Database.Sqlite.Path != "" {
 		stateDir = filepath.Dir(scfg.Database.Sqlite.Path)
@@ -1753,6 +1970,39 @@ func LoadServerConfig() (*Config, error) {
 	}
 
 	return scfg, nil
+}
+
+func isZeroOrEmptyShortID(sidHex string) bool {
+	s := strings.TrimSpace(sidHex)
+	if s == "" {
+		return true
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) == 0 || len(b) > 8 {
+		return false // malformed lengths are validated separately
+	}
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func readSecretFileStrict(path, label string) (string, error) {
+	resolved := os.ExpandEnv(strings.TrimSpace(path))
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(resolved); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("refusing to read %s from %q with insecure permissions %04o (run chmod 600)", label, resolved, fi.Mode().Perm())
+		}
+	}
+	b, err := os.ReadFile(resolved)
+	if err != nil {
+		return "", fmt.Errorf("reading %s %q: %w", label, resolved, err)
+	}
+	val := strings.TrimSpace(string(b))
+	clear(b)
+	return val, nil
 }
 
 // ResolveXRayIdentity returns the per-server secret and derived Reality

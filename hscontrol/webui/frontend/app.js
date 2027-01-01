@@ -17,6 +17,8 @@ const DOTS_ICON =
   '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>';
 
 const VALID_TABS = new Set([
+  "onboarding",
+  "decoy",
   "nodes",
   "users",
   "keys",
@@ -36,6 +38,9 @@ const state = {
   keys: [],
   apiKeys: [],
   health: null,
+  decoy: null,
+  derpData: null,
+  highlightedRegionId: null,
   activeTab: "nodes",
 };
 
@@ -45,28 +50,78 @@ function apiBase() {
   return "/web/api";
 }
 
-// ---------- Theme ----------
+// ---------- Themes ----------
+const THEMES = [
+  { id: "obsidian", name: "Slate", desc: "Neutral graphite & cobalt", swatch: "linear-gradient(135deg,#0b0d10 0%,#0b0d10 52%,#3b82f6 52%,#3b82f6 100%)" },
+  { id: "paper", name: "Studio", desc: "Warm stone & cobalt", swatch: "linear-gradient(135deg,#f6f6f4 0%,#f6f6f4 52%,#1d4ed8 52%,#1d4ed8 100%)" },
+  { id: "aurora", name: "Midnight", desc: "Charcoal & muted indigo", swatch: "linear-gradient(135deg,#0e0f14 0%,#0e0f14 52%,#6366f1 52%,#6366f1 100%)" },
+  { id: "emerald", name: "Forest", desc: "Dark pine & emerald", swatch: "linear-gradient(135deg,#0c100f 0%,#0c100f 52%,#10b981 52%,#10b981 100%)" },
+  { id: "amber", name: "Espresso", desc: "Warm dark & amber", swatch: "linear-gradient(135deg,#11100e 0%,#11100e 52%,#d97706 52%,#d97706 100%)" },
+  { id: "rose", name: "Plum", desc: "Deep neutral & rose", swatch: "linear-gradient(135deg,#120f13 0%,#120f13 52%,#e11d48 52%,#e11d48 100%)" },
+];
+
+const THEME_IDS = new Set(THEMES.map((t) => t.id));
+
+function normalizeTheme(theme) {
+  if (theme === "dark") return "obsidian";
+  if (theme === "light") return "paper";
+  return THEME_IDS.has(theme) ? theme : "obsidian";
+}
+
 function currentTheme() {
-  const attr = document.documentElement.getAttribute("data-theme");
-  if (attr === "dark" || attr === "light") return attr;
-  return "light";
+  return normalizeTheme(document.documentElement.getAttribute("data-theme"));
 }
 
-function setTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
+function updateThemeButton() {
+  const cur = currentTheme();
+  const info = THEMES.find((t) => t.id === cur) || THEMES[0];
+  const label = document.getElementById("themeTriggerLabel");
+  const swatch = document.getElementById("themeTriggerSwatch");
+  if (label) label.textContent = info.name;
+  if (swatch) swatch.style.background = info.swatch;
+  document.querySelectorAll(".theme-option").forEach((el) => {
+    const active = el.dataset.themeId === cur;
+    el.classList.toggle("is-active", active);
+    el.setAttribute("aria-checked", String(active));
+  });
+}
+
+function renderThemeMenu() {
+  const menu = document.getElementById("themeMenu");
+  if (!menu) return;
+  const cur = currentTheme();
+  menu.innerHTML =
+    '<div class="theme-menu-head">Appearance</div>' +
+    THEMES.map(
+      (t) => `<button type="button" class="dropdown-item theme-option${t.id === cur ? " is-active" : ""}" role="menuitemradio" aria-checked="${t.id === cur}" data-theme-id="${esc(t.id)}">
+        <span class="theme-option-swatch" style="background:${t.swatch}" aria-hidden="true"></span>
+        <span class="theme-option-meta">
+          <span class="theme-option-name">${esc(t.name)}</span>
+          <span class="theme-option-desc">${esc(t.desc)}</span>
+        </span>
+        <span class="theme-option-check" aria-hidden="true">✓</span>
+      </button>`,
+    ).join("");
+  updateThemeButton();
+}
+
+function setTheme(theme, announce = false) {
+  const next = normalizeTheme(theme);
+  document.documentElement.setAttribute("data-theme", next);
   try {
-    localStorage.setItem("stscale_theme", theme);
+    localStorage.setItem("stscale_theme", next);
   } catch (e) {}
-}
-
-function toggleTheme() {
-  setTheme(currentTheme() === "dark" ? "light" : "dark");
+  updateThemeButton();
+  if (announce) {
+    const info = THEMES.find((t) => t.id === next);
+    if (info) toast(`Theme: ${info.name}`, "info");
+  }
 }
 
 // ---------- Auth / Storage ----------
 function getAPIKey() {
   try {
-    return localStorage.getItem("stscale_apikey") || "";
+    return sessionStorage.getItem("stscale_apikey") || "";
   } catch (e) {
     return "";
   }
@@ -74,8 +129,8 @@ function getAPIKey() {
 
 function setAPIKey(k) {
   try {
-    if (k) localStorage.setItem("stscale_apikey", k);
-    else localStorage.removeItem("stscale_apikey");
+    if (k) sessionStorage.setItem("stscale_apikey", k);
+    else sessionStorage.removeItem("stscale_apikey");
   } catch (e) {}
   updateKeyIndicator();
 }
@@ -396,7 +451,7 @@ function openAPIKeyModal(message) {
   return openModal({
     title: "API Key",
     bodyHTML: `
-      <p>${esc(message || "Enter a StealthScale API key to store in your browser (localStorage). Leave empty to clear.")}</p>
+      <p>${esc(message || "Enter an API key to keep in this browser tab (sessionStorage). Leave empty to clear.")}</p>
       <label class="field">
         <span class="field-label">API key</span>
         <input id="modalApiKey" class="input mono" type="password" value="${esc(current)}" placeholder="hskey-api-..." autocomplete="off" />
@@ -461,6 +516,8 @@ function setTab(name, updateHash = true) {
   if (updateHash && location.hash !== "#" + name) {
     history.replaceState(null, "", "#" + name);
   }
+  if (name === "onboarding") loadOnboarding();
+  if (name === "decoy") loadDecoy();
   if (name === "nodes") loadNodes();
   if (name === "users") loadUsers();
   if (name === "keys") loadKeys();
@@ -476,16 +533,29 @@ function setTab(name, updateHash = true) {
 // ---------- Nodes (Machines) ----------
 function populateVlessSelect() {
   const sel = document.getElementById("vlessNodeSelect");
-  if (!sel) return;
-  const cur = document.getElementById("vlessId")?.value.trim() || sel.value;
-  sel.innerHTML =
-    '<option value="">Select a machine…</option>' +
-    state.nodes
-      .map(
-        (n) =>
-          `<option value="${esc(n.id)}"${String(n.id) === cur ? " selected" : ""}>${esc(n.hostname || n.givenName || "node-" + n.id)} (ID ${esc(n.id)})</option>`,
-      )
-      .join("");
+  if (sel) {
+    const cur = document.getElementById("vlessId")?.value.trim() || sel.value;
+    sel.innerHTML =
+      '<option value="">Select a machine…</option>' +
+      state.nodes
+        .map(
+          (n) =>
+            `<option value="${esc(n.id)}"${String(n.id) === cur ? " selected" : ""}>${esc(n.hostname || n.givenName || "node-" + n.id)} (ID ${esc(n.id)})</option>`,
+        )
+        .join("");
+  }
+  const mSel = document.getElementById("magicNodeSelect");
+  if (mSel) {
+    const curM = mSel.value || (state.nodes[0] ? String(state.nodes[0].id) : "");
+    mSel.innerHTML =
+      '<option value="">Select a machine…</option>' +
+      state.nodes
+        .map(
+          (n) =>
+            `<option value="${esc(n.id)}"${String(n.id) === curM ? " selected" : ""}>${esc(n.hostname || n.givenName || "node-" + n.id)} (ID ${esc(n.id)})</option>`,
+        )
+        .join("");
+  }
 }
 
 function renderNodes() {
@@ -517,18 +587,33 @@ function renderNodes() {
       : `${state.nodes.length} ${state.nodes.length === 1 ? "machine" : "machines"}`;
   }
 
-  // Update KPIs
+  // Update KPIs with smooth count-up micro-animation
   const tagged = state.nodes.filter((n) => (n.tags || []).length > 0).length;
   const withExpiry = state.nodes.filter((n) => Boolean(n.expiry)).length;
   const withOverride = state.nodes.filter((n) => Boolean(n.vless?.address || n.vless?.security)).length;
-  const setText = (id, v) => {
+  const animateKPI = (id, target) => {
     const el = document.getElementById(id);
-    if (el) el.textContent = String(v);
+    if (!el) return;
+    const to = Number(target) || 0;
+    const from = parseInt(el.textContent, 10);
+    if (Number.isNaN(from) || from === to || document.documentElement.classList.contains("is-golden") || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      el.textContent = String(to);
+      return;
+    }
+    const start = performance.now();
+    const dur = 360;
+    const step = (now) => {
+      const p = Math.min(1, (now - start) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = String(Math.round(from + (to - from) * eased));
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
   };
-  setText("kpiTotalNodes", state.nodes.length);
-  setText("kpiTaggedNodes", tagged);
-  setText("kpiExpiringNodes", withExpiry);
-  setText("kpiOverrideNodes", withOverride);
+  animateKPI("kpiTotalNodes", state.nodes.length);
+  animateKPI("kpiTaggedNodes", tagged);
+  animateKPI("kpiExpiringNodes", withExpiry);
+  animateKPI("kpiOverrideNodes", withOverride);
   updateTabCount("nodes", state.nodes.length);
 
   const tbody = document.getElementById("nodesBody");
@@ -602,6 +687,7 @@ function renderNodes() {
         <td>${expiryPill}</td>
         <td class="td-actions">
           <div class="row-actions">
+            <button type="button" class="btn btn-xs btn-primary" data-action="node-magic" data-id="${esc(n.id)}" title="Create a one-paste Magic String invite">Invite</button>
             <button type="button" class="btn btn-xs" data-action="node-vless" data-id="${esc(n.id)}">VLESS</button>
             <div class="row-menu-wrap">
               <button type="button" class="btn btn-ghost btn-icon" data-action="toggle-row-menu" aria-label="More actions" aria-expanded="false">${DOTS_ICON}</button>
@@ -1130,8 +1216,397 @@ async function savePolicy() {
   }
 }
 
+// ---------- Onboarding (Magic String) ----------
+function renderMagicCodeSplit(magic) {
+  const s = String(magic || "");
+  if (s.length <= 4) return `<span class="magic-tag">${esc(s)}</span>`;
+  return `<span class="magic-body">${esc(s.slice(0, -4))}</span><span class="magic-tag" title="Last 4 characters encode and verify the main body">${esc(s.slice(-4))}</span>`;
+}
+
+async function loadOnboarding(preselectNodeID) {
+  await Promise.allSettled([loadNodes(), loadDecoy(true)]);
+  populateVlessSelect();
+  if (preselectNodeID) {
+    const sel = document.getElementById("magicNodeSelect");
+    if (sel) sel.value = String(preselectNodeID);
+  }
+  const addrInp = document.getElementById("magicAddress");
+  const wcNote = document.getElementById("onboardWildcardNote");
+  if (state.decoy) {
+    if (addrInp && !addrInp.value && state.decoy.publicAddress) {
+      addrInp.value = state.decoy.publicAddress;
+    }
+    if (wcNote) {
+      wcNote.hidden = !(state.decoy.listenIsWildcard && !state.decoy.publicAddress);
+    }
+  }
+}
+
+async function generateMagicString() {
+  const nodeID = document.getElementById("magicNodeSelect")?.value || "";
+  if (!nodeID) {
+    toast("Pick a device slot first (or register a machine).", "info");
+    return;
+  }
+  const address = (document.getElementById("magicAddress")?.value || "").trim();
+  const label = (document.getElementById("magicLabel")?.value || "").trim();
+  const createAuthKey = Boolean(document.getElementById("magicCreateAuthKey")?.checked);
+  const reusable = Boolean(document.getElementById("magicReusable")?.checked);
+
+  const btn = document.getElementById("generateMagicBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const d = await fetchJSONMethod("/magic", "POST", {
+      nodeID,
+      address,
+      label,
+      createAuthKey,
+      reusable,
+    });
+    const out = document.getElementById("magicOutput");
+    if (out) out.hidden = false;
+    const codeEl = document.getElementById("magicCodeDisplay");
+    if (codeEl) {
+      codeEl.dataset.fullMagic = d.magic || "";
+      codeEl.innerHTML = renderMagicCodeSplit(d.magic || "");
+    }
+    const tagPill = document.getElementById("magicTagPill");
+    if (tagPill) tagPill.textContent = `Check tag: ${d.tag || "—"}`;
+    const joinCmd = document.getElementById("magicJoinCmd");
+    if (joinCmd) joinCmd.textContent = d.joinCommand || "stscale join";
+    const rawURI = document.getElementById("magicRawURI");
+    if (rawURI) rawURI.textContent = d.vlessURI || "";
+
+    const p = d.preview || {};
+    const grid = document.getElementById("magicPreviewGrid");
+    if (grid) {
+      grid.innerHTML = `
+        <div class="kv-item"><span class="kv-label">Network</span><span class="kv-val">${esc(p.label || "(unnamed)")}</span></div>
+        <div class="kv-item"><span class="kv-label">Disguise site</span><span class="kv-val">${esc(p.decoyName || "Default")}</span></div>
+        <div class="kv-item"><span class="kv-label">Server (masked)</span><span class="kv-val mono">${esc(p.maskedAddress || "—")}:${esc(p.port ?? "—")}</span></div>
+        <div class="kv-item"><span class="kv-label">Sign-in</span><span class="kv-val">${p.hasAuthKey ? '<span class="pill pill-ok">One-step key included</span>' : '<span class="pill pill-warn">Approval link</span>'}</span></div>
+      `;
+    }
+
+    const warnBox = document.getElementById("magicWarnings");
+    if (warnBox) {
+      const ws = d.warnings || [];
+      if (ws.length) {
+        warnBox.hidden = false;
+        warnBox.innerHTML = `<ul>${ws.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`;
+      } else {
+        warnBox.hidden = true;
+        warnBox.innerHTML = "";
+      }
+    }
+    toast("Magic String ready to copy!", "ok");
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function decodeMagicString() {
+  const input = (document.getElementById("magicDecodeInput")?.value || "").trim();
+  const grid = document.getElementById("magicDecodeResult");
+  if (!input) {
+    setBanner("magicDecodeBanner", "Paste a Magic String to check it.", "warn");
+    if (grid) grid.hidden = true;
+    return;
+  }
+  try {
+    const d = await fetchJSONMethod("/magic/decode", "POST", { magic: input });
+    setBanner(
+      "magicDecodeBanner",
+      d.format === "magic"
+        ? `Valid Magic String — last 4 characters (${d.tag}) match the main body.`
+        : "Valid legacy vless:// link (consider sharing a disguised Magic String instead).",
+      "ok",
+    );
+    if (grid) {
+      grid.hidden = false;
+      grid.innerHTML = `
+        <div class="kv-item"><span class="kv-label">Network</span><span class="kv-val">${esc(d.label || "(unnamed)")}</span></div>
+        <div class="kv-item"><span class="kv-label">Disguise site</span><span class="kv-val">${esc(d.decoyName || "Default")}</span></div>
+        <div class="kv-item"><span class="kv-label">Server (masked)</span><span class="kv-val mono">${esc(d.maskedAddress || "—")}:${esc(d.port ?? "—")}</span></div>
+        <div class="kv-item"><span class="kv-label">Sign-in key</span><span class="kv-val">${d.hasAuthKey ? "Included (one-step)" : "Not included (approval link)"}</span></div>
+      `;
+    }
+  } catch (e) {
+    setBanner("magicDecodeBanner", e.message, "err");
+    if (grid) grid.hidden = true;
+  }
+}
+
+// ---------- Decoy Strategy ----------
+function renderDecoyDiagram(friendlyName, dest, stealthOk) {
+  const wrap = document.getElementById("decoyDiagram");
+  if (!wrap) return;
+  const site = esc(friendlyName || "Cloudflare");
+  const destLabel = esc(dest || "www.cloudflare.com:443");
+  const gateColor = stealthOk ? "var(--ok)" : "var(--warn)";
+  const gateFill = stealthOk ? "var(--ok-soft)" : "var(--warn-soft)";
+  wrap.innerHTML = `
+    <svg class="diagram-svg" viewBox="0 0 760 212" role="img" aria-label="How StealthScale decoy routing works">
+      <defs>
+        <marker id="arrMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0 1 L10 5 L0 9 z" fill="var(--text-muted)" />
+        </marker>
+        <marker id="arrAccent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0 1 L10 5 L0 9 z" fill="var(--accent)" />
+        </marker>
+        <marker id="arrOk" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0 1 L10 5 L0 9 z" fill="var(--ok)" />
+        </marker>
+        <filter id="nodeGlow" x="-30%" y="-30%" width="160%" height="160%">
+          <feGaussianBlur stdDeviation="5" result="blur" />
+          <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+      </defs>
+
+      <rect class="svg-card" x="14" y="24" width="178" height="66" rx="12" fill="var(--surface-subtle)" stroke="var(--border-strong)" />
+      <text x="103" y="51" text-anchor="middle" fill="var(--text)" font-size="13" font-weight="650">Uninvited visitor</text>
+      <text x="103" y="71" text-anchor="middle" fill="var(--text-muted)" font-size="11.5">Scanner / ISP / firewall</text>
+
+      <rect class="svg-card" x="14" y="120" width="178" height="66" rx="12" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+      <text x="103" y="147" text-anchor="middle" fill="var(--accent)" font-size="13" font-weight="650">You / invited friend</text>
+      <text x="103" y="167" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">Holds the Magic String</text>
+
+      <rect class="svg-pulse-ring" x="278" y="48" width="199" height="114" rx="16" fill="none" stroke="${gateColor}" stroke-width="1.5" opacity="0.45" />
+      <rect x="285" y="56" width="185" height="98" rx="13" fill="${gateFill}" stroke="${gateColor}" stroke-width="1.8" />
+      <text x="377" y="92" text-anchor="middle" fill="${gateColor}" font-size="13.5" font-weight="700">Your Server (:443)</text>
+      <text x="377" y="113" text-anchor="middle" fill="var(--text)" font-size="11.5">Real Reality handshake check</text>
+      <text x="377" y="133" text-anchor="middle" fill="var(--text-muted)" font-size="11">${stealthOk ? "● Disguise ready" : "● Check pending (fail-closed)"}</text>
+
+      <rect class="svg-card" x="560" y="24" width="186" height="66" rx="12" fill="var(--surface-subtle)" stroke="var(--border-strong)" />
+      <text x="653" y="51" text-anchor="middle" fill="var(--text)" font-size="13" font-weight="650">Real ${site}</text>
+      <text x="653" y="71" text-anchor="middle" fill="var(--text-muted)" font-size="11">${destLabel}</text>
+
+      <rect class="svg-card" x="560" y="120" width="186" height="66" rx="12" fill="var(--ok-soft)" stroke="var(--ok-border)" />
+      <text x="653" y="147" text-anchor="middle" fill="var(--ok)" font-size="13" font-weight="650">Private Tunnel</text>
+      <text x="653" y="167" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">Encrypted network &amp; relays</text>
+
+      <path id="decoyPathOut1" d="M192 57 C 238 57, 240 84, 282 84" stroke="var(--text-muted)" stroke-width="1.8" fill="none" stroke-dasharray="6 5" class="flow-dash-slow" marker-end="url(#arrMuted)" />
+      <path id="decoyPathOut2" d="M470 84 C 512 84, 514 57, 557 57" stroke="var(--text-muted)" stroke-width="1.8" fill="none" stroke-dasharray="6 5" class="flow-dash-slow" marker-end="url(#arrMuted)" />
+
+      <path id="decoyPathIn1" d="M192 153 C 238 153, 240 126, 282 126" stroke="var(--accent)" stroke-width="2.4" fill="none" marker-end="url(#arrAccent)" />
+      <path id="decoyPathIn1Anim" d="M192 153 C 238 153, 240 126, 282 126" stroke="var(--accent-glow)" stroke-width="3" fill="none" stroke-dasharray="10 26" stroke-linecap="round" class="flow-dash-fast" opacity="0.85" />
+
+      <path id="decoyPathIn2" d="M470 126 C 512 126, 514 153, 557 153" stroke="var(--ok)" stroke-width="2.4" fill="none" marker-end="url(#arrOk)" />
+      <path id="decoyPathIn2Anim" d="M470 126 C 512 126, 514 153, 557 153" stroke="var(--ok-dot)" stroke-width="3" fill="none" stroke-dasharray="10 26" stroke-linecap="round" class="flow-dash-fast" opacity="0.9" />
+    </svg>
+  `;
+}
+
+function renderDecoyUI(d) {
+  const row = document.getElementById("decoyStatusRow");
+  if (row) {
+    row.innerHTML = [
+      `<span class="pill pill-blue">Active decoy: <strong>${esc(d.friendlyName || "Cloudflare")}</strong> (${esc(d.dest)})</span>`,
+      `<span class="pill ${d.stealthSatisfied ? "pill-ok" : "pill-warn"}"><span class="pill-dot"></span>${d.stealthSatisfied ? "Stealth check passing" : "Stealth check pending / closed"}</span>`,
+      `<span class="pill pill-neutral mono">SNI: ${esc((d.serverNames || []).join(", ") || "auto")}</span>`,
+      d.canSwapLive ? '<span class="pill pill-ok">Live swap enabled (no restart)</span>' : "",
+    ]
+      .filter(Boolean)
+      .join("");
+  }
+  renderDecoyDiagram(d.friendlyName, d.dest, d.stealthSatisfied);
+
+  const grid = document.getElementById("decoyPresetGrid");
+  if (!grid) return;
+  const presets = d.presets || [];
+  grid.innerHTML = presets
+    .map((p) => {
+      const isActive = p.id === d.activePreset;
+      const badgeCls =
+        p.risk === "recommended" ? "pill-ok" : p.risk === "caution" ? "pill-err" : "pill-warn";
+      const warningsHTML = (p.warnings || []).length
+        ? `<ul class="decoy-warnings">${p.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`
+        : "";
+      return `<div class="decoy-card${isActive ? " is-active" : ""}">
+        <div class="decoy-card-head">
+          <div class="decoy-name">${esc(p.name)}</div>
+          <span class="pill ${badgeCls}">${esc(p.badge)}</span>
+        </div>
+        <div class="decoy-dest mono">${esc(p.dest)}</div>
+        <div class="decoy-summary">${esc(p.summary)}</div>
+        ${warningsHTML}
+        <div class="decoy-card-foot">
+          ${
+            isActive
+              ? '<span class="pill pill-blue">Currently active</span>'
+              : `<button type="button" class="btn btn-sm" data-action="decoy-select" data-preset="${esc(p.id)}">Switch to ${esc(p.name)}</button>`
+          }
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+async function loadDecoy(silent = false) {
+  try {
+    const d = await fetchJSON("/decoy");
+    state.decoy = d;
+    renderDecoyUI(d);
+  } catch (e) {
+    if (!silent) {
+      setBanner("decoyBanner", "Could not load decoy settings: " + e.message, "err");
+    }
+  }
+}
+
+async function openDecoyConfirmModal({ name, dest, serverNames, warnings }) {
+  const warnItems = [
+    "All existing Magic Strings and vless:// links will stop working immediately — you must send fresh invites to every device.",
+    "If this website is blocked, slow, or unreachable from your server, StealthScale will fail closed and hide DERP relays until you switch back.",
+    ...(warnings || []),
+  ];
+  await openModal({
+    title: `Switch decoy to ${name || dest}?`,
+    bodyHTML: `
+      <p>Your server will pretend to be <strong>${esc(name || dest)}</strong> (<code>${esc(dest)}</code>).</p>
+      <div class="warning-list" style="margin-top:0">
+        <ul>${warnItems.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="modalDecoyAck" required />
+        I understand these consequences and know I need to share fresh Magic Strings.
+      </label>
+    `,
+    submitLabel: `Switch to ${name || "new decoy"}`,
+    submitClass: dest.toLowerCase().includes("microsoft") ? "btn-danger-solid" : "btn-primary",
+    onSubmit: async (bodyEl) => {
+      if (!bodyEl.querySelector("#modalDecoyAck").checked) {
+        throw new Error("Please tick the confirmation box first.");
+      }
+      const res = await fetchJSONMethod("/decoy", "POST", {
+        dest,
+        serverNames,
+        acknowledgeWarnings: true,
+      });
+      toast(`Decoy switched to ${res.friendlyName || dest}`, "ok");
+      setBanner(
+        "decoyBanner",
+        `Switched to ${res.friendlyName || dest} (${res.dest}). Remember to open "Get started" and share fresh Magic Strings with all devices.`,
+        "warn",
+      );
+      await loadDecoy();
+      return true;
+    },
+  });
+}
+
+async function probeCurrentDecoy() {
+  const btn = document.getElementById("probeDecoyBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const d = await fetchJSONMethod("/decoy/probe", "POST", {});
+    setBanner("decoyBanner", d.message, d.ok ? "ok" : "err");
+    toast(d.ok ? "Decoy check passed!" : "Decoy check failed", d.ok ? "ok" : "err");
+    loadDecoy(true);
+  } catch (e) {
+    setBanner("decoyBanner", e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 // ---------- DERP Relays ----------
-function renderDERPRegions(derpMap) {
+function renderDERPExplainer(stealthOk, shouldInclude, regionCount) {
+  const el = document.getElementById("derpExplainer");
+  if (!el) return;
+  if (stealthOk && shouldInclude) {
+    el.className = "derp-explainer is-ok";
+    el.innerHTML = `<div>
+      <div class="derp-explainer-title">Stealth safety gate is OPEN — ${regionCount} relay ${regionCount === 1 ? "region" : "regions"} active</div>
+      <div>Your decoy check passed, so devices can safely use encrypted backup relays when direct peer-to-peer connections aren't available.</div>
+    </div>`;
+  } else {
+    el.className = "derp-explainer is-warn";
+    el.innerHTML = `<div>
+      <div class="derp-explainer-title">Stealth safety gate is CLOSED (fail-closed protection)</div>
+      <div>Relays are hidden on purpose until your decoy check passes — preventing anyone from spotting StealthScale relays on your server. Check the <strong>Decoy strategy</strong> tab to test your disguise site.</div>
+    </div>`;
+  }
+}
+
+function renderDERPTopology(derpMap, stealthOk) {
+  const wrap = document.getElementById("derpTopology");
+  if (!wrap) return;
+  const regionsObj = derpMap?.Regions || derpMap?.regions || {};
+  const regions = Object.values(regionsObj);
+  const gateColor = stealthOk ? "var(--ok)" : "var(--warn)";
+  const gateFill = stealthOk ? "var(--ok-soft)" : "var(--warn-soft)";
+
+  if (!regions.length) {
+    wrap.innerHTML = `
+      <svg class="diagram-svg" viewBox="0 0 760 150" role="img" aria-label="DERP relay topology (no active regions)">
+        <rect x="24" y="42" width="180" height="64" rx="10" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+        <text x="114" y="70" text-anchor="middle" fill="var(--accent)" font-size="13.5" font-weight="650">Your Devices</text>
+        <text x="114" y="90" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">Connected via Magic String</text>
+
+        <rect x="288" y="34" width="190" height="80" rx="12" fill="${gateFill}" stroke="${gateColor}" stroke-width="1.5" />
+        <text x="383" y="68" text-anchor="middle" fill="${gateColor}" font-size="13.5" font-weight="700">Stealth Gate</text>
+        <text x="383" y="90" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">${stealthOk ? "Open — no regions configured" : "Locked — relays hidden"}</text>
+
+        <rect x="556" y="42" width="180" height="64" rx="10" fill="var(--surface-muted)" stroke="var(--border-strong)" stroke-dasharray="5 4" />
+        <text x="646" y="70" text-anchor="middle" fill="var(--text-muted)" font-size="13" font-weight="600">No Relays Shown</text>
+        <text x="646" y="90" text-anchor="middle" fill="var(--text-muted)" font-size="11">Fail-closed or empty map</text>
+
+        <line x1="204" y1="74" x2="288" y2="74" stroke="var(--accent)" stroke-width="2" />
+        <line x1="478" y1="74" x2="556" y2="74" stroke="var(--text-muted)" stroke-width="1.8" stroke-dasharray="5 4" />
+      </svg>`;
+    return;
+  }
+
+  const rowH = 66;
+  const height = Math.max(170, regions.length * rowH + 34);
+  const midY = Math.round(height / 2);
+
+  const linesAndNodes = regions
+    .map((r, i) => {
+      const rid = r.RegionID ?? r.regionID;
+      const code = r.RegionCode || r.regionCode || "";
+      const name = r.RegionName || r.regionName || `Region ${rid}`;
+      const nodes = r.Nodes || r.nodes || [];
+      const y = 22 + i * rowH;
+      const cy = y + 26;
+      const hi = String(state.highlightedRegionId) === String(rid);
+      const stroke = hi ? "var(--accent)" : stealthOk ? "var(--ok-border)" : "var(--border-strong)";
+      const fill = hi ? "var(--accent-soft)" : "var(--surface)";
+      const lineStroke = hi ? "var(--accent)" : stealthOk ? "var(--ok-dot)" : "var(--text-muted)";
+      const dash = stealthOk ? "" : ' stroke-dasharray="5 4"';
+      return `
+        <path d="M446 ${midY} C 495 ${midY}, 495 ${cy}, 538 ${cy}" stroke="${lineStroke}" stroke-width="${hi ? 2.6 : 1.8}" fill="none"${dash} opacity="${stealthOk ? 0.9 : 0.65}" />
+        ${stealthOk ? `<path d="M446 ${midY} C 495 ${midY}, 495 ${cy}, 538 ${cy}" stroke="${hi ? "var(--accent-glow)" : "var(--ok-dot)"}" stroke-width="${hi ? 3.2 : 2.6}" fill="none" stroke-dasharray="8 26" stroke-linecap="round" class="flow-dash-fast" />` : ""}
+        <g class="derp-svg-node" data-action="derp-highlight" data-region="${esc(rid)}" style="cursor:pointer">
+          <rect class="svg-card" x="538" y="${y}" width="206" height="52" rx="11" fill="${fill}" stroke="${stroke}" stroke-width="${hi ? 2.2 : 1.3}" />
+          <circle cx="556" cy="${cy}" r="5" fill="${stealthOk ? "var(--ok-dot)" : "var(--warn)"}" class="${stealthOk ? "svg-dot-pulse" : ""}" />
+          <text x="570" y="${y + 22}" fill="var(--text)" font-size="13" font-weight="650">${esc(name)} (#${esc(rid)})</text>
+          <text x="570" y="${y + 39}" fill="var(--text-muted)" font-size="11">${esc(code ? code.toUpperCase() + " · " : "")}${nodes.length} relay ${nodes.length === 1 ? "node" : "nodes"}</text>
+        </g>`;
+    })
+    .join("");
+
+  wrap.innerHTML = `
+    <svg class="diagram-svg" viewBox="0 0 760 ${height}" role="img" aria-label="Interactive DERP relay topology map">
+      <rect class="svg-card" x="18" y="${midY - 34}" width="166" height="68" rx="12" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+      <text x="101" y="${midY - 4}" text-anchor="middle" fill="var(--accent)" font-size="13.5" font-weight="650">Your Devices</text>
+      <text x="101" y="${midY + 16}" text-anchor="middle" fill="var(--text-secondary)" font-size="11.5">Peer-to-peer mesh</text>
+
+      <rect class="svg-pulse-ring" x="253" y="${midY - 49}" width="200" height="98" rx="16" fill="none" stroke="${gateColor}" stroke-width="1.4" opacity="0.4" />
+      <rect x="260" y="${midY - 42}" width="186" height="84" rx="13" fill="${gateFill}" stroke="${gateColor}" stroke-width="1.8" />
+      <text x="353" y="${midY - 6}" text-anchor="middle" fill="${gateColor}" font-size="13.5" font-weight="700">Stealth Gate</text>
+      <text x="353" y="${midY + 14}" text-anchor="middle" fill="var(--text)" font-size="11.5">${stealthOk ? "● Open — relays visible" : "● Closed — fail-closed"}</text>
+
+      <line x1="184" y1="${midY}" x2="260" y2="${midY}" stroke="var(--accent)" stroke-width="2.2" />
+      <line x1="184" y1="${midY}" x2="260" y2="${midY}" stroke="var(--accent-glow)" stroke-width="3" stroke-dasharray="8 20" stroke-linecap="round" class="flow-dash-fast" />
+      ${linesAndNodes}
+    </svg>`;
+}
+
+function renderDERPRegions(derpMap, stealthOk) {
   const grid = document.getElementById("derpRegionsGrid");
   if (!grid) return;
   const regionsObj = derpMap?.Regions || derpMap?.regions || {};
@@ -1142,18 +1617,25 @@ function renderDERPRegions(derpMap) {
   }
   grid.innerHTML = regions
     .map((r) => {
+      const rid = r.RegionID ?? r.regionID;
+      const hi = String(state.highlightedRegionId) === String(rid);
       const nodes = (r.Nodes || r.nodes || [])
         .map(
           (n) => `<div class="region-node">
             <div class="region-node-name mono">${esc(n.Name || n.name || "node")}</div>
             <div class="region-node-host mono">${esc(n.HostName || n.hostName || n.IPv4 || n.IPv6 || "—")}${n.DERPPort ? `:${esc(n.DERPPort)}` : ""}</div>
+            <div class="region-meta">
+              <span class="pill ${stealthOk ? "pill-ok" : "pill-warn"}"><span class="pill-dot"></span>${stealthOk ? "Active" : "Gated"}</span>
+              ${n.STUNPort ? `<span class="mono">STUN :${esc(n.STUNPort)}</span>` : ""}
+              ${n.InsecureForTests ? '<span class="pill pill-err">Insecure</span>' : ""}
+            </div>
           </div>`,
         )
         .join("");
-      return `<div class="region-card">
+      return `<div class="region-card${hi ? " is-highlighted" : ""}" data-action="derp-highlight" data-region="${esc(rid)}">
         <div class="region-head">
-          <div class="region-title">${esc(r.RegionName || r.regionName || `Region ${r.RegionID || r.regionID}`)}</div>
-          <span class="pill pill-neutral mono">#${esc(r.RegionID ?? r.regionID)} ${esc(r.RegionCode || r.regionCode || "")}</span>
+          <div class="region-title">${esc(r.RegionName || r.regionName || `Region ${rid}`)}</div>
+          <span class="pill pill-neutral mono">#${esc(rid)} ${esc(r.RegionCode || r.regionCode || "")}</span>
         </div>
         ${nodes || '<div class="dim" style="font-size:12px">No relay nodes</div>'}
       </div>`;
@@ -1164,17 +1646,22 @@ function renderDERPRegions(derpMap) {
 async function loadDERP() {
   try {
     const d = await fetchJSON("/derp");
+    state.derpData = d;
     document.getElementById("derpBody").textContent = JSON.stringify(d, null, 2);
     const draft = document.getElementById("derpInput");
     if (draft && !draft.value && d.derpMap) draft.value = JSON.stringify(d.derpMap, null, 2);
-    renderDERPRegions(d.derpMap);
+    const ok = Boolean(d.stealth_satisfied);
+    const shouldInclude = Boolean(d.shouldIncludeDERP);
+    const regionCount = Object.keys(d.derpMap?.Regions || d.derpMap?.regions || {}).length;
+    renderDERPExplainer(ok, shouldInclude, regionCount);
+    renderDERPTopology(d.derpMap, ok);
+    renderDERPRegions(d.derpMap, ok);
     const st = document.getElementById("derpStatus");
-    const ok = d.stealth_satisfied;
     st.innerHTML = [
       `<span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="pill-dot"></span>${ok ? "Stealth satisfied" : "Stealth NOT satisfied — DERP fail-closed"}</span>`,
-      `<span class="pill ${d.shouldIncludeDERP ? "pill-ok" : "pill-warn"}">shouldIncludeDERP: ${esc(d.shouldIncludeDERP)}</span>`,
+      `<span class="pill ${shouldInclude ? "pill-ok" : "pill-warn"}">Visible to clients: ${shouldInclude ? "Yes" : "Hidden"}</span>`,
       `<span class="pill ${d.runtime ? "pill-blue" : "pill-neutral"}">${d.runtime ? "Source: Runtime override" : "Source: Config / file"}</span>`,
-      d.xray?.security ? `<span class="pill pill-neutral mono">XRay: ${esc(d.xray.security)}</span>` : "",
+      d.xray?.security ? `<span class="pill pill-neutral mono">Transport: ${esc(d.xray.security)}</span>` : "",
     ]
       .filter(Boolean)
       .join("");
@@ -1495,8 +1982,26 @@ function wireEvents() {
     setTab("nodes");
   });
   document.getElementById("healthPill")?.addEventListener("click", () => setTab("health"));
-  document.getElementById("themeToggle")?.addEventListener("click", toggleTheme);
   document.getElementById("apiKeyBtn")?.addEventListener("click", () => openAPIKeyModal());
+
+  // Theme picker dropdown
+  renderThemeMenu();
+  const themeBtn = document.getElementById("themeMenuBtn");
+  const themeMenu = document.getElementById("themeMenu");
+  themeBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const opening = themeMenu.hidden;
+    closeAllMenus();
+    themeMenu.hidden = !opening;
+    themeBtn.setAttribute("aria-expanded", String(opening));
+  });
+  themeMenu?.addEventListener("click", (e) => {
+    const opt = e.target.closest("[data-theme-id]");
+    if (!opt) return;
+    e.stopPropagation();
+    setTheme(opt.dataset.themeId, true);
+    closeAllMenus();
+  });
 
   // Account dropdown
   const acctBtn = document.getElementById("accountMenuBtn");
@@ -1527,6 +2032,45 @@ function wireEvents() {
   });
 
   // Toolbar / action buttons
+  document.getElementById("onboardRefreshBtn")?.addEventListener("click", () => loadOnboarding());
+  document.getElementById("generateMagicBtn")?.addEventListener("click", generateMagicString);
+  document.getElementById("onboardToDecoyBtn")?.addEventListener("click", () => setTab("decoy"));
+  document.getElementById("decodeMagicBtn")?.addEventListener("click", decodeMagicString);
+  document.getElementById("copyMagicBtn")?.addEventListener("click", (e) => {
+    const val = document.getElementById("magicCodeDisplay")?.dataset.fullMagic || "";
+    copyText(val, e.currentTarget);
+  });
+  document.getElementById("copyJoinCmdBtn")?.addEventListener("click", (e) => {
+    copyText(document.getElementById("magicJoinCmd")?.textContent || "stscale join", e.currentTarget);
+  });
+  document.getElementById("copyMagicURIBtn")?.addEventListener("click", (e) => {
+    copyText(document.getElementById("magicRawURI")?.textContent || "", e.currentTarget);
+  });
+  document.getElementById("machinesInviteBtn")?.addEventListener("click", () => setTab("onboarding"));
+  document.getElementById("refreshDecoyBtn")?.addEventListener("click", () => loadDecoy());
+  document.getElementById("probeDecoyBtn")?.addEventListener("click", probeCurrentDecoy);
+  document.getElementById("applyCustomDecoyBtn")?.addEventListener("click", () => {
+    const dest = (document.getElementById("customDecoyDest")?.value || "").trim();
+    if (!dest) {
+      toast("Enter a custom decoy host:port first.", "info");
+      return;
+    }
+    const rawNames = document.getElementById("customDecoySNIs")?.value || "";
+    const serverNames = rawNames
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    openDecoyConfirmModal({
+      name: dest,
+      dest,
+      serverNames,
+      warnings: [
+        "Custom decoys are not pre-tested — make sure the site supports TLS 1.3 and has a certificate chain under 8192 bytes.",
+        "Make sure the SNI names match the decoy domain to avoid active-probe mismatches.",
+      ],
+    });
+  });
+
   document.getElementById("refreshNodesBtn")?.addEventListener("click", loadNodes);
   document.getElementById("nodesSearch")?.addEventListener("input", renderNodes);
 
@@ -1613,7 +2157,22 @@ function wireEvents() {
     const id = actEl.dataset.id;
     const name = actEl.dataset.name;
 
-    if (action === "node-vless") {
+    if (action === "node-magic") {
+      setTab("onboarding");
+      loadOnboarding(id);
+    } else if (action === "decoy-select") {
+      const preset = (state.decoy?.presets || []).find((p) => p.id === actEl.dataset.preset);
+      if (preset) {
+        openDecoyConfirmModal(preset);
+      }
+    } else if (action === "derp-highlight") {
+      const rid = actEl.dataset.region;
+      state.highlightedRegionId = String(state.highlightedRegionId) === String(rid) ? null : rid;
+      if (state.derpData) {
+        renderDERPTopology(state.derpData.derpMap, Boolean(state.derpData.stealth_satisfied));
+        renderDERPRegions(state.derpData.derpMap, Boolean(state.derpData.stealth_satisfied));
+      }
+    } else if (action === "node-vless") {
       document.getElementById("vlessId").value = id;
       setTab("vless");
       loadVLESS();
@@ -1662,6 +2221,12 @@ function wireEvents() {
 
 // ---------- Clock ----------
 function startClock() {
+  if (new URLSearchParams(location.search).get("golden") === "1") {
+    const el = document.getElementById("clock");
+    if (el) el.textContent = "12:00";
+    document.documentElement.classList.add("is-golden");
+    return;
+  }
   const tick = () => {
     const el = document.getElementById("clock");
     if (el) el.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

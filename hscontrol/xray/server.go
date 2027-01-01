@@ -32,16 +32,18 @@ import (
 )
 
 var (
-	realityHandshakeSuccess = promauto.NewCounterVec(prometheus.CounterOpts{
+	// Metrics omit decoy dest and sni labels so a metrics scrape never
+	// exposes the configured Reality target or active SNI set.
+	realityHandshakeSuccess = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: "stealthscale",
 		Name:      "reality_handshake_success_total",
 		Help:      "total count of successful Reality handshakes",
-	}, []string{"dest", "sni"})
+	})
 	realityHandshakeFailure = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "stealthscale",
 		Name:      "reality_handshake_failure_total",
 		Help:      "total count of failed Reality handshakes",
-	}, []string{"dest", "sni", "reason"})
+	}, []string{"reason"})
 
 	// listenerConfig binds every VLESS listener (net.Listen cannot carry a
 	// context).
@@ -65,6 +67,16 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
+// CloseWrite forwards TCP/TLS half-close to the underlying connection when
+// supported (e.g. *net.TCPConn, *reality.Conn, *tls.Conn) so bidirectional
+// exit relays propagate EOF instead of deadlocking.
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
 // Server serves VLESS connections for individual nodes. Nodes whose effective
 // endpoint shares an address, port and security variant share a single TCP
 // listener; the deterministic UUID derived from the node ID selects the node
@@ -77,10 +89,11 @@ type Server struct {
 	tlsConfig     *utls.Config
 	realityConfig *reality.Config
 
-	mu          sync.Mutex
-	listeners   map[types.NodeID]*nodeListener
-	shares      map[endpointKey]*listenerShare
-	httpHandler http.Handler
+	mu             sync.Mutex
+	listeners      map[types.NodeID]*nodeListener
+	shares         map[endpointKey]*listenerShare
+	httpHandler    http.Handler
+	redactClientIP bool
 }
 
 // endpointKey identifies one bound VLESS endpoint. Nodes whose
@@ -174,10 +187,11 @@ func NewServer(cfg *types.XRayConfig, handler func(net.Conn)) (*Server, error) {
 			return nil, fmt.Errorf("building reality config: %w", err)
 		}
 		s.realityConfig = rc
-		// Prime the global post-handshake lens cache so the first client
-		// handshake doesn't block waiting for dest probing. This dials the
-		// dest in the background using utls (same as xray's NewListener).
-		go reality.DetectPostHandshakeRecordsLens(rc)
+		// Prime the global post-handshake NewSessionTicket record-length cache
+		// strictly through rc.DialContext (honoring decoy_proxy /
+		// require_decoy_proxy instead of reality.DetectPostHandshakeRecordsLens,
+		// which ignores DialContext and leaks the server IP via net.Dial).
+		PrimePostHandshakeRecordsLens(context.Background(), rc)
 		fp := cfg.UTLSFingerprint
 		if fp == "" {
 			fp = "chrome"
@@ -185,10 +199,11 @@ func NewServer(cfg *types.XRayConfig, handler func(net.Conn)) (*Server, error) {
 		log.Info().
 			Str("security", "reality_xtls").
 			Str("utls", fp).
+			Msg("xray: reality_xtls stealth transport enabled (xtls/reality)")
+		log.Debug().
 			Str("reality_dest", rc.Dest).
 			Strs("server_names", cfg.Reality.ServerNames).
-			Str("short_id", cfg.Reality.ShortID).
-			Msg("xray: reality_xtls stealth transport enabled (xtls/reality)")
+			Msg("xray: reality decoy configuration loaded")
 	case "none", "":
 		// no TLS
 	default:
@@ -257,8 +272,7 @@ func buildRealityConfig(cfg *types.XRayConfig) (*reality.Config, error) {
 		}
 	}
 	if len(serverNames) == 0 {
-		// Fallback decoys — both cloudflare and microsoft as requested.
-		for _, sn := range []string{"www.cloudflare.com", "www.microsoft.com", "cloudflare.com", "microsoft.com"} {
+		for _, sn := range types.DefaultServerNamesForDest(dest) {
 			serverNames[sn] = true
 		}
 	}
@@ -270,8 +284,11 @@ func buildRealityConfig(cfg *types.XRayConfig) (*reality.Config, error) {
 	for _, sidHex := range ids {
 		sidHex = strings.TrimSpace(sidHex)
 		if sidHex == "" {
-			// Empty shortId is allowed in xray when config.ShortIds contains "".
-			// That maps to [8]byte{} (all zeros). Include it.
+			if cfg.Stealth.Enforce {
+				log.Warn().Msg("xray: rejecting empty reality short_id under stealth.enforce=true")
+				continue
+			}
+			// Empty shortId is allowed only when stealth.enforce is false.
 			var zero [8]byte
 			shortIds[zero] = true
 			continue
@@ -279,15 +296,19 @@ func buildRealityConfig(cfg *types.XRayConfig) (*reality.Config, error) {
 		b, err := hex.DecodeString(sidHex)
 		if err != nil {
 			// Skip malformed entries but log
-			log.Warn().Str("short_id", sidHex).Msg("xray: skipping invalid reality short_id")
+			log.Warn().Int("len", len(sidHex)).Msg("xray: skipping invalid reality short_id")
 			continue
 		}
 		if len(b) > 8 {
-			log.Warn().Str("short_id", sidHex).Int("len", len(b)).Msg("xray: reality short_id too long (max 8 bytes), truncating is insecure — rejecting")
+			log.Warn().Int("len", len(b)).Msg("xray: reality short_id too long (max 8 bytes), truncating is insecure — rejecting")
 			continue
 		}
 		var arr [8]byte
 		copy(arr[:], b)
+		if cfg.Stealth.Enforce && arr == ([8]byte{}) {
+			log.Warn().Msg("xray: rejecting all-zero reality short_id under stealth.enforce=true")
+			continue
+		}
 		shortIds[arr] = true
 	}
 	if len(shortIds) == 0 {
@@ -295,7 +316,7 @@ func buildRealityConfig(cfg *types.XRayConfig) (*reality.Config, error) {
 		if cfg.Reality.ShortID != "" {
 			if b, err := hex.DecodeString(cfg.Reality.ShortID); err == nil {
 				if len(b) > 8 {
-					log.Warn().Str("short_id", cfg.Reality.ShortID).Msg("xray: derived short_id too long, ignoring")
+					log.Warn().Int("len", len(b)).Msg("xray: derived short_id too long, ignoring")
 				} else {
 					var arr [8]byte
 					copy(arr[:], b)
@@ -305,17 +326,27 @@ func buildRealityConfig(cfg *types.XRayConfig) (*reality.Config, error) {
 		}
 	}
 
+	if len(shortIds) == 0 && cfg.Stealth.Enforce {
+		return nil, fmt.Errorf("xray: no valid non-zero reality short_id configured under stealth.enforce=true")
+	}
+	decoyDial, err := NewDecoyDialer(cfg.Reality.DecoyProxy, cfg.Reality.RequireDecoyProxy)
+	if err != nil {
+		return nil, fmt.Errorf("configuring reality decoy dialer: %w", err)
+	}
+	maxTimeDiff := cfg.Reality.MaxTimeDiff
+	if maxTimeDiff == 0 {
+		maxTimeDiff = 2 * time.Minute
+	}
 	show := false
 	rc := &reality.Config{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, address)
-		},
+		DialContext:            decoyDial,
 		Type:                   "tcp",
 		Dest:                   dest,
 		ServerNames:            serverNames,
 		PrivateKey:             privBytes,
 		ShortIds:               shortIds,
+		MinClientVer:           []byte{1, 0, 0},
+		MaxTimeDiff:            maxTimeDiff,
 		Show:                   show,
 		SessionTicketsDisabled: true,
 	}
@@ -438,6 +469,154 @@ func (s *Server) EnsureSharedListener(ctx context.Context) error {
 	return nil
 }
 
+// SetRedactClientIPs controls whether client remote IP addresses are redacted
+// from xray transport logs.
+func (s *Server) SetRedactClientIPs(redact bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.redactClientIP = redact
+}
+
+func (s *Server) logRemoteAddr(conn net.Conn) string {
+	s.mu.Lock()
+	redact := s.redactClientIP
+	s.mu.Unlock()
+	if redact || conn == nil || conn.RemoteAddr() == nil {
+		return "<redacted>"
+	}
+	return conn.RemoteAddr().String()
+}
+
+// currentRealityConfig returns the active Reality config under s.mu.
+func (s *Server) currentRealityConfig() (*reality.Config, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var names []string
+	if s.cfg != nil && len(s.cfg.Reality.ServerNames) > 0 {
+		names = append([]string(nil), s.cfg.Reality.ServerNames...)
+	}
+	return s.realityConfig, names
+}
+
+// UpdateRealityDecoy atomically replaces the active Reality decoy destination
+// and matching SNI list without restarting listeners or dropping existing
+// sessions. New handshakes immediately use the new decoy.
+func (s *Server) UpdateRealityDecoy(ctx context.Context, dest string, serverNames []string) error {
+	dest = strings.TrimSpace(dest)
+	if dest == "" {
+		return errors.New("decoy destination is required")
+	}
+	if strings.Contains(dest, "://") {
+		parsed, err := parseDestHost(dest)
+		if err != nil {
+			return fmt.Errorf("invalid decoy destination %q: %w", dest, err)
+		}
+		dest = parsed
+	}
+	if !strings.Contains(dest, ":") {
+		dest += ":443"
+	}
+	host, portStr, err := net.SplitHostPort(dest)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return fmt.Errorf("invalid decoy destination %q (expected host:port)", dest)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return fmt.Errorf("invalid decoy port %q", portStr)
+	}
+
+	cleanedNames := make([]string, 0, len(serverNames))
+	for _, sn := range serverNames {
+		sn = strings.TrimSpace(sn)
+		if sn == "" {
+			continue
+		}
+		if !types.ServerNameMatchesDest(dest, sn) {
+			return fmt.Errorf("server name %q does not match decoy destination %q — mismatched SNIs expose the server to active probing", sn, dest)
+		}
+		cleanedNames = append(cleanedNames, sn)
+	}
+	if len(cleanedNames) == 0 {
+		cleanedNames = types.DefaultServerNamesForDest(dest)
+	}
+
+	s.mu.Lock()
+	if s.cfg == nil {
+		s.mu.Unlock()
+		return errors.New("xray config unavailable")
+	}
+	if normalizeListenerSecurity(s.cfg.Security) != "reality_xtls" {
+		sec := s.cfg.Security
+		s.mu.Unlock()
+		return fmt.Errorf("runtime decoy swap requires security=reality_xtls (got %q)", sec)
+	}
+	cfgCopy := *s.cfg
+	s.mu.Unlock()
+
+	cfgCopy.Reality.Dest = dest
+	cfgCopy.Reality.ServerNames = cleanedNames
+	newRC, err := buildRealityConfig(&cfgCopy)
+	if err != nil {
+		return fmt.Errorf("building updated reality config: %w", err)
+	}
+	PrimePostHandshakeRecordsLens(ctx, newRC)
+
+	s.mu.Lock()
+	s.realityConfig = newRC
+	s.cfg.Reality.Dest = dest
+	s.cfg.Reality.ServerNames = cleanedNames
+	s.mu.Unlock()
+
+	log.Info().
+		Str("reality_dest", dest).
+		Strs("server_names", cleanedNames).
+		Msg("xray: updated reality decoy configuration at runtime")
+	return nil
+}
+
+// ProbeRealityDest performs a single TLS reachability check against the
+// configured Reality decoy destination so the stealth readiness gate can
+// fail closed if the decoy becomes unreachable.
+func (s *Server) ProbeRealityDest(ctx context.Context) error {
+	rc, cfgNames := s.currentRealityConfig()
+	if rc == nil {
+		return nil
+	}
+	dial := rc.DialContext
+	if dial == nil {
+		var d net.Dialer
+		dial = d.DialContext
+	}
+	raw, err := dial(ctx, rc.Type, rc.Dest)
+	if err != nil {
+		return fmt.Errorf("dialing reality dest: %w", err)
+	}
+	defer raw.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = raw.SetDeadline(dl)
+	}
+	sni := ""
+	if len(cfgNames) > 0 {
+		sni = cfgNames[0]
+	}
+	if sni == "" {
+		if h, _, herr := net.SplitHostPort(rc.Dest); herr == nil {
+			sni = h
+		} else {
+			sni = rc.Dest
+		}
+	}
+	tlsConn := utls.UClient(raw, &utls.Config{
+		ServerName: sni,
+		MinVersion: tls.VersionTLS12,
+	}, utls.HelloChrome_Auto)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("reality dest TLS probe: %w", err)
+	}
+	_ = tlsConn.Close()
+	return nil
+}
+
 // SetHTTPHandler installs the control-plane HTTP handler served on the open
 // shared endpoint after the TLS handshake. A connection whose first bytes are
 // an HTTP request is handed to this handler; VLESS connections (whose first
@@ -479,13 +658,18 @@ func (s *Server) EnsureNodeListener(ctx context.Context, nodeID types.NodeID, ov
 
 	// The listener's security variant drives the handshake dispatch in
 	// handleConn. Derive it from the raw variant: the override's when
-	// present, the server's own otherwise.
+	// present, the server's own otherwise. When stealth enforcement is on,
+	// refuse any per-node downgrade off reality_xtls.
 	sec := s.cfg.Security
 	if override != nil {
 		sec = override.Security
 	}
+	normSec := normalizeListenerSecurity(sec)
+	if s.cfg.Stealth.Enforce && normSec != "reality_xtls" {
+		return nil, fmt.Errorf("stealth.enforce=true forbids non-Reality node listener security %q", sec)
+	}
 
-	key := endpointKey{addr: config.Address, port: config.Port, security: normalizeListenerSecurity(sec)}
+	key := endpointKey{addr: config.Address, port: config.Port, security: normSec}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -737,11 +921,11 @@ func (s *Server) nodeForUUID(share *listenerShare, clientUUID string) (types.Nod
 		return 0, false
 	}
 
-	// The shared endpoint accepts UUIDs of not-yet-registered nodes so
-	// they can complete registration over the stealth stream. Without
-	// this the first node (and every new node) could not reach the
-	// control plane because the listener only exists on :443.
-	if share.open {
+	// The shared endpoint accepts UUIDs of not-yet-registered nodes only when
+	// strict_uuid is false so a brand-new node can complete registration over
+	// the stealth stream. When strict_uuid is true, only registered node UUIDs
+	// receive a VLESS ack.
+	if share.open && (s.cfg == nil || !s.cfg.StrictUUID) {
 		return 0, true
 	}
 
@@ -755,34 +939,25 @@ func (s *Server) handleConn(ctx context.Context, share *listenerShare, conn net.
 	// share was bound (server-wide security for the shared endpoint, the
 	// override's variant for an overridden endpoint).
 	security := share.security
-	// Reality path uses xtls/reality which steals the dest handshake;
-	// plain tls/xtls path uses utls.
-	dest := ""
-	sni := ""
-	if s.cfg != nil {
-		dest = s.cfg.Reality.Dest
-		if len(s.cfg.Reality.ServerNames) > 0 {
-			sni = s.cfg.Reality.ServerNames[0]
-		}
-	}
 
+	rc, _ := s.currentRealityConfig()
 	switch {
-	case s.realityConfig != nil && security == "reality_xtls":
-		rConn, err := reality.Server(ctx, conn, s.realityConfig)
+	case rc != nil && security == "reality_xtls":
+		rConn, err := reality.Server(ctx, conn, rc)
 		if err != nil {
 			// xtls/reality already forwards unauthenticated ClientHellos to
 			// the decoy dest itself (MirrorConn). Do not dial the dest again
 			// here: a second connection without replaying the ClientHello is
 			// an observable fingerprint and gives the probe a broken response
 			// instead of the genuine decoy handshake.
-			realityHandshakeFailure.WithLabelValues(dest, sni, "reality_server").Inc()
+			realityHandshakeFailure.WithLabelValues("reality_server").Inc()
 			// Unauthenticated probes land here on every public :443 scan (the
 			// client is relayed to the decoy by xtls/reality). Keep them out of
 			// default logs so probe traffic cannot flood operator logs.
 			log.Debug().Err(err).Str("addr", share.ln.Addr().String()).Msg("xray: Reality handshake failed")
 			return
 		}
-		realityHandshakeSuccess.WithLabelValues(dest, sni).Inc()
+		realityHandshakeSuccess.Inc()
 		conn = rConn
 	case s.tlsConfig != nil && (security == "tls" || security == "xtls"):
 		tlsConn := utls.Server(conn, s.tlsConfig)
@@ -808,7 +983,11 @@ func (s *Server) handleConn(ctx context.Context, share *listenerShare, conn net.
 		return
 	}
 
-	deadline := time.Now().Add(s.cfg.Timeout)
+	timeout := s.cfg.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
 	if err := conn.SetDeadline(deadline); err != nil {
 		return
 	}
@@ -821,7 +1000,7 @@ func (s *Server) handleConn(ctx context.Context, share *listenerShare, conn net.
 		br := bufio.NewReader(conn)
 		first, err := br.Peek(1)
 		if err != nil {
-			log.Warn().Err(err).Str("remote_addr", conn.RemoteAddr().String()).Msg("xray: reading connection preamble")
+			log.Warn().Err(err).Str("remote_addr", s.logRemoteAddr(conn)).Msg("xray: reading connection preamble")
 			return
 		}
 
@@ -831,27 +1010,27 @@ func (s *Server) handleConn(ctx context.Context, share *listenerShare, conn net.
 			return
 		}
 
-		clientUUID, rest, err := ParseVLESSRequest(br)
+		clientUUID, cmd, rest, err := parseVLESSRequestHeader(br)
 		if err != nil {
-			log.Warn().Err(err).Str("remote_addr", conn.RemoteAddr().String()).Msg("xray: malformed VLESS header")
+			log.Warn().Err(err).Str("remote_addr", s.logRemoteAddr(conn)).Msg("xray: malformed VLESS header")
 			return
 		}
 
 		_ = conn.SetDeadline(time.Time{})
-		s.routeVLESS(share, conn, clientUUID, rest)
+		s.routeVLESS(ctx, share, conn, clientUUID, cmd, rest)
 		return
 	}
 
-	clientUUID, rest, err := ParseVLESSRequest(conn)
+	clientUUID, cmd, rest, err := parseVLESSRequestHeader(conn)
 	if err != nil {
-		log.Warn().Err(err).Str("remote_addr", conn.RemoteAddr().String()).Msg("xray: malformed VLESS header")
+		log.Warn().Err(err).Str("remote_addr", s.logRemoteAddr(conn)).Msg("xray: malformed VLESS header")
 		return
 	}
 
 	// The header has been consumed; the payload stream may now run
 	// indefinitely.
 	_ = conn.SetDeadline(time.Time{})
-	s.routeVLESS(share, conn, clientUUID, rest)
+	s.routeVLESS(ctx, share, conn, clientUUID, cmd, rest)
 }
 
 // serveHTTPConn serves the control-plane handler over one already-authenticated
@@ -923,9 +1102,9 @@ func (c *trackedConn) Close() error {
 }
 
 // routeVLESS validates the VLESS UUID against the share and hands the stream
-// to the application handler after the version ack.
-func (s *Server) routeVLESS(share *listenerShare, conn net.Conn, clientUUID string, rest *bufio.Reader) {
-
+// to the exit-node proxy handler (for vlessAddonTCP / vlessAddonDNS) or the
+// control-plane Noise handler (for addon 0) after the version ack.
+func (s *Server) routeVLESS(ctx context.Context, share *listenerShare, conn net.Conn, clientUUID string, cmd byte, rest *bufio.Reader) {
 	nodeID, ok := s.nodeForUUID(share, clientUUID)
 	if !ok {
 		// Never log expected UUIDs — they are HMAC(secret,"uuid-namespace")[:16]→UUIDv5,
@@ -939,6 +1118,29 @@ func (s *Server) routeVLESS(share *listenerShare, conn net.Conn, clientUUID stri
 			Str("addr", share.ln.Addr().String()).
 			Str("got_uuid_prefix", gotPrefix).
 			Msg("xray: rejecting connection: unknown VLESS UUID")
+		return
+	}
+
+	if cmd == vlessAddonTCP || cmd == vlessAddonDNS || cmd == vlessAddonVisionTCP || cmd == vlessAddonVisionDNS {
+		// Exit-node tunneling requires an explicitly enabled exit node and a
+		// REGISTERED node UUID (never an unknown bootstrap UUID on :443).
+		if nodeID == 0 || s.cfg == nil || !s.cfg.ExitNode.Enabled {
+			log.Debug().
+				Uint64("node_id", uint64(nodeID)).
+				Uint8("cmd", cmd).
+				Msg("xray: rejecting exit-node tunnel stream")
+			return
+		}
+		var stream net.Conn = &bufferedConn{Conn: conn, r: rest}
+		if cmd == vlessAddonVisionTCP || cmd == vlessAddonVisionDNS {
+			stream = NewVisionConn(stream, true)
+			defer stream.Close()
+		}
+		if cmd == vlessAddonTCP || cmd == vlessAddonVisionTCP {
+			s.handleExitTCP(ctx, stream)
+		} else {
+			s.handleExitDNS(ctx, stream)
+		}
 		return
 	}
 

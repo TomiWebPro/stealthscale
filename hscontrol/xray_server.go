@@ -5,6 +5,7 @@ package hscontrol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
@@ -34,6 +35,7 @@ func (h *StealthScale) StartXRayServer(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating xray server: %w", err)
 	}
+	s.SetRedactClientIPs(h.cfg.Log.RedactClientIPs)
 
 	// The open shared endpoint also fronts the control plane behind the same
 	// TLS/Reality handshake: HTTP requests (discovery /key, WebUI/API) are
@@ -113,4 +115,20 @@ func (h *StealthScale) ensureXRayListenerForNode(nodeID types.NodeID) error {
 	}
 
 	return nil
+}
+
+// SetRealityDecoy swaps the active Reality decoy destination at runtime.
+func (h *StealthScale) SetRealityDecoy(ctx context.Context, dest string, serverNames []string) error {
+	if h.xrayServer == nil {
+		return errors.New("XRay transport is not running")
+	}
+	return h.xrayServer.UpdateRealityDecoy(ctx, dest, serverNames)
+}
+
+// ProbeRealityDecoy performs a single TLS probe against the active Reality decoy.
+func (h *StealthScale) ProbeRealityDecoy(ctx context.Context) error {
+	if h.xrayServer == nil {
+		return errors.New("XRay transport is not running")
+	}
+	return h.xrayServer.ProbeRealityDest(ctx)
 }

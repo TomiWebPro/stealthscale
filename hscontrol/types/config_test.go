@@ -487,7 +487,8 @@ func TestOIDCConfigValidation(t *testing.T) {
 			oidcBlock: `
   issuer: https://idp.example.com
   client_id: stealthscale
-  client_secret: sekret`,
+  client_secret: sekret
+  allow_external_in_stealth: true`,
 			wantErr: "",
 		},
 	}

@@ -162,15 +162,19 @@ func dialVLESSConn(ctx context.Context, cfg *VLESSConfig) (net.Conn, time.Durati
 	}
 
 	// sni resolves the TLS SNI to present. For reality_xtls the SNI must be
-	// the decoy destination host, never the real server address — presenting
-	// the real address as SNI while the certificate claims the decoy is a
-	// classic (and fatal) Reality giveaway.
+	// the decoy destination host (or explicit cfg.ServerName matching it),
+	// never the real server address — presenting the real address as SNI while
+	// the certificate claims the decoy is a classic (and fatal) Reality giveaway.
 	sni := cfg.Address
-	if sec == "reality_xtls" && cfg.Dest != "" {
-		if host, _, herr := net.SplitHostPort(cfg.Dest); herr == nil {
-			sni = host
-		} else {
-			sni = cfg.Dest
+	if sec == "reality_xtls" {
+		if cfg.ServerName != "" {
+			sni = cfg.ServerName
+		} else if cfg.Dest != "" {
+			if host, _, herr := net.SplitHostPort(cfg.Dest); herr == nil {
+				sni = host
+			} else {
+				sni = cfg.Dest
+			}
 		}
 		// Dest may be an IP:port for local testing (e.g. 127.0.0.1:xxxxx) where
 		// SNI must be a real decoy name. IP SNIs are stripped by Go/utls
@@ -184,7 +188,7 @@ func dialVLESSConn(ctx context.Context, cfg *VLESSConfig) (net.Conn, time.Durati
 	case "tls", "xtls":
 		uconf := &utls.Config{
 			ServerName:         sni,
-			InsecureSkipVerify: true,
+			InsecureSkipVerify: cfg.AllowInsecureTLS,
 			MinVersion:         tls.VersionTLS12,
 			NextProtos:         []string{"h2", "http/1.1"},
 		}
@@ -363,18 +367,26 @@ func ParseVLESSURI(uri string) (*VLESSConfig, error) {
 			spxEsc = u
 		}
 	}
+	sniEsc := params["sni"]
+	if sniEsc != "" {
+		if u, err := url.QueryUnescape(sniEsc); err == nil {
+			sniEsc = u
+		}
+	}
 	cfg := &VLESSConfig{
-		ID:        id,
-		Network:   "tcp",
-		Address:   host,
-		Port:      port,
-		Security:  security,
-		Dest:      destEsc,
-		FP:        params["fp"],
-		PublicKey: params["pbk"],
-		ShortID:   params["sid"],
-		SpiderX:   spxEsc,
-		Timeout:   30 * time.Second,
+		ID:         id,
+		Network:    "tcp",
+		Address:    host,
+		Port:       port,
+		Security:   security,
+		Dest:       destEsc,
+		ServerName: sniEsc,
+		FP:         params["fp"],
+		PublicKey:  params["pbk"],
+		ShortID:    params["sid"],
+		SpiderX:    spxEsc,
+		Flow:       params["flow"],
+		Timeout:    30 * time.Second,
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err

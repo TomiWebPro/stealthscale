@@ -73,7 +73,8 @@ func TestWebSessionLifecycle(t *testing.T) {
 	})
 	assert.False(t, ok)
 
-	// Clear cookie sets MaxAge < 0 and respects X-Forwarded-Proto.
+	// Clear cookie sets MaxAge < 0 and ignores spoofable X-Forwarded-Proto,
+	// honoring explicit forceSecure instead.
 	clearW := httptest.NewRecorder()
 	clearReq := httptest.NewRequest(http.MethodPost, "/web/api/logout", nil)
 	clearReq.Header.Set("X-Forwarded-Proto", "https")
@@ -81,5 +82,11 @@ func TestWebSessionLifecycle(t *testing.T) {
 	cleared := clearW.Result().Cookies()
 	require.Len(t, cleared, 1)
 	assert.Equal(t, -1, cleared[0].MaxAge)
-	assert.True(t, cleared[0].Secure)
+	assert.False(t, cleared[0].Secure, "must not trust spoofable X-Forwarded-Proto header")
+
+	clearW2 := httptest.NewRecorder()
+	clearWebSessionCookie(clearW2, clearReq, true)
+	cleared2 := clearW2.Result().Cookies()
+	require.Len(t, cleared2, 1)
+	assert.True(t, cleared2[0].Secure, "explicit forceSecure must set Secure cookie attribute")
 }

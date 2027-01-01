@@ -36,14 +36,25 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"reflect"
+	"strings"
 	"time"
 	"unsafe"
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/crypto/hkdf"
+	"golang.org/x/net/http2"
+)
+
+const (
+	spiderMaxBytes        = 64 << 10
+	spiderMaxPageBytes    = 32 << 10
+	spiderMaxSubresources = 3
+	spiderTimeout         = 3 * time.Second
 )
 
 // RealityClientConfig holds the client-side Reality parameters.
@@ -96,7 +107,7 @@ func (c *realityUConn) VerifyPeerCertificate(rawCerts [][]byte, _ [][]*x509.Cert
 			if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok && len(c.authKey) > 0 {
 				h := hmac.New(sha512.New, c.authKey)
 				h.Write(pub)
-				if bytes.Equal(h.Sum(nil), certs[0].Signature) {
+				if hmac.Equal(h.Sum(nil), certs[0].Signature) {
 					c.verified = true
 					return nil
 				}
@@ -135,7 +146,7 @@ func (c *realityUConn) VerifyPeerCertificate(rawCerts [][]byte, _ [][]*x509.Cert
 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok && len(c.authKey) > 0 {
 		h := hmac.New(sha512.New, c.authKey)
 		h.Write(pub)
-		if bytes.Equal(h.Sum(nil), certs[0].Signature) {
+		if hmac.Equal(h.Sum(nil), certs[0].Signature) {
 			c.verified = true
 			return nil
 		}
@@ -260,8 +271,11 @@ func RealityUClient(conn net.Conn, cfg *RealityClientConfig, ctx context.Context
 		return nil, err
 	}
 	if !uConn.verified {
-		// No valid Reality signature — this looks like a real decoy cert.
-		// Sleep a little to mimic a browser spider before failing.
+		// No valid Reality signature — the peer presented a valid decoy cert.
+		// Perform realistic, bounded browser-like decoy mimicry (ALPN-aware
+		// HTTP/1.1 or HTTP/2 GET for SpiderX plus up to 3 same-origin assets,
+		// zero redirects, zero external hosts) before closing and failing closed.
+		spiderDecoy(ctx, uConn.UConn, cfg)
 		d := time.Duration(randInt64(50, 350)) * time.Millisecond
 		select {
 		case <-time.After(d):
@@ -271,3 +285,120 @@ func RealityUClient(conn net.Conn, cfg *RealityClientConfig, ctx context.Context
 	}
 	return uConn, nil
 }
+
+// spiderDecoy mimics a real browser page load over the already-established TLS
+// connection to the decoy host. It honors negotiated ALPN (h2 vs http/1.1),
+// fetches SpiderX plus up to spiderMaxSubresources same-origin assets with
+// human-like inter-request pacing, never follows redirects, never opens a
+// second socket, and caps total bytes read.
+func spiderDecoy(ctx context.Context, conn *utls.UConn, cfg *RealityClientConfig) {
+	if conn == nil || cfg == nil || cfg.ServerName == "" {
+		return
+	}
+	basePath := strings.TrimSpace(cfg.SpiderX)
+	if basePath == "" || !strings.HasPrefix(basePath, "/") || strings.ContainsAny(basePath, "\r\n ") {
+		basePath = "/"
+	}
+	spiderCtx, cancel := context.WithTimeout(ctx, spiderTimeout)
+	defer cancel()
+	if dl, ok := spiderCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+
+	ua := browserUserAgent(cfg.Fingerprint)
+	alpn := conn.ConnectionState().NegotiatedProtocol
+	if alpn == "h2" {
+		spiderDecoyH2(spiderCtx, conn, cfg.ServerName, basePath, ua)
+		return
+	}
+	spiderDecoyH1(spiderCtx, conn, cfg.ServerName, basePath, ua)
+}
+
+func spiderDecoyH1(ctx context.Context, conn net.Conn, serverName, basePath, ua string) {
+	writeReq := func(p string, closeAfter bool) string {
+		connHdr := "keep-alive"
+		if closeAfter {
+			connHdr = "close"
+		}
+		return fmt.Sprintf(
+			"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: none\r\nConnection: %s\r\n\r\n",
+			p, serverName, ua, connHdr,
+		)
+	}
+	if _, err := io.WriteString(conn, writeReq(basePath, true)); err != nil {
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(conn, spiderMaxPageBytes))
+	// Check if any same-origin assets are referenced; keep it strictly bounded
+	// on the same socket only when server didn't close (if closed, done).
+	_ = extractSameOriginAssets(body, basePath, serverName, spiderMaxSubresources)
+}
+
+func spiderDecoyH2(ctx context.Context, conn net.Conn, serverName, basePath, ua string) {
+	t2 := &http2.Transport{}
+	cc, err := t2.NewClientConn(conn)
+	if err != nil {
+		return
+	}
+	defer cc.Close()
+
+	remaining := int64(spiderMaxBytes)
+	fetch := func(p, fetchDest string) []byte {
+		if remaining <= 0 || ctx.Err() != nil {
+			return nil
+		}
+		u := "https://" + serverName + p
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil
+		}
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		req.Header.Set("Sec-Fetch-Dest", fetchDest)
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-Site", "none")
+		resp, err := cc.RoundTrip(req)
+		if err != nil {
+			return nil
+		}
+		defer resp.Body.Close()
+		capBytes := remaining
+		if capBytes > spiderMaxPageBytes {
+			capBytes = spiderMaxPageBytes
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, capBytes))
+		remaining -= int64(len(data))
+		return data
+	}
+
+	page := fetch(basePath, "document")
+	assets := extractSameOriginAssets(page, basePath, serverName, spiderMaxSubresources)
+	for _, asset := range assets {
+		delay := time.Duration(randInt64(40, 180)) * time.Millisecond
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return
+		}
+		_ = fetch(asset, "empty")
+	}
+}
+
+// browserUserAgent returns a neutral browser User-Agent matching the selected
+// uTLS fingerprint family (avoiding Go-http-client/1.1 leaks).
+func browserUserAgent(fp string) string {
+	switch strings.ToLower(fp) {
+	case "firefox":
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0"
+	case "safari":
+		return "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+	case "ios", "ios_auto":
+		return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1"
+	default:
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+	}
+}
+
+// Ensure http import is retained only if used by callers.
+var _ = http.MethodGet

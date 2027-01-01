@@ -95,7 +95,7 @@ func (h *StealthScale) NoiseUpgradeHandler(
 	writer http.ResponseWriter,
 	req *http.Request,
 ) {
-	log.Trace().Caller().Msgf("noise upgrade handler for client %s", req.RemoteAddr)
+	log.Trace().Caller().Msg("noise upgrade handler")
 
 	upgrade := req.Header.Get("Upgrade")
 	if upgrade == "" {
@@ -189,7 +189,7 @@ func (h *StealthScale) noiseRouter(ns noiseServer, remoteAddr string) http.Handl
 	// client IP instead of the reverse proxy's loopback peer.
 	r.Use(overrideRemoteAddr(remoteAddr))
 
-	r.Use(middleware.RequestLogger(&zerologRequestLogger{}))
+	r.Use(middleware.RequestLogger(&zerologRequestLogger{redactClientIP: h.cfg.Log.RedactClientIPs}))
 	r.Use(middleware.Recoverer)
 
 	r.Handle("/metrics", metrics.Handler())
