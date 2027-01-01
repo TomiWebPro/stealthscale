@@ -238,8 +238,6 @@ func TestGrantPolicies(t *testing.T) { //nolint:gocyclo
 		require.NotEmpty(t, nm1Before.PacketFilter,
 			"PacketFilter should have rules from first grant policy")
 
-		updateCountPhase1 := c1.UpdateCount()
-
 		// Phase 2: Change to a grant policy with app capability
 		// (structurally different from IP-only grant).
 		changed, err = srv.State().SetPolicy([]byte(`{
@@ -266,16 +264,17 @@ func TestGrantPolicies(t *testing.T) { //nolint:gocyclo
 			srv.App.Change(changes...)
 		}
 
-		// Wait for the second policy update to arrive.
+		// Wait for the second policy update carrying the app grant to arrive
+		// (an unrelated periodic/peer netmap update can bump UpdateCount first).
 		c1.WaitForCondition(t, "second grant policy update",
 			10*time.Second,
 			func(nm *netmap.NetworkMap) bool {
-				return c1.UpdateCount() > updateCountPhase1
+				return hasCapMatches(nm.PacketFilter)
 			})
 		c2.WaitForCondition(t, "second grant policy update",
 			10*time.Second,
 			func(nm *netmap.NetworkMap) bool {
-				return c2.UpdateCount() > countC2
+				return c2.UpdateCount() > countC2 && hasCapMatches(nm.PacketFilter)
 			})
 
 		// Verify the second policy added cap grants that weren't
