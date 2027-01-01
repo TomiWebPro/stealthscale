@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Sign in — StealthScale Admin</title>
+    <title>Sign in</title>
     <link
       rel="icon"
       type="image/svg+xml"
@@ -11,50 +11,80 @@
     />
     <script>
       (function () {
+        var valid = { obsidian: 1, aurora: 1, paper: 1, amber: 1, emerald: 1, rose: 1 };
         try {
-          var t = localStorage.getItem("stscale_theme");
-          if (t === "dark" || t === "light") {
-            document.documentElement.setAttribute("data-theme", t);
+          var q = new URLSearchParams(location.search).get("theme");
+          var t = q || localStorage.getItem("stscale_theme");
+          if (t === "dark") t = "obsidian";
+          if (t === "light") t = "paper";
+          if (new URLSearchParams(location.search).get("golden") === "1") {
+            document.documentElement.classList.add("is-golden");
           }
-        } catch (e) {}
+          document.documentElement.setAttribute("data-theme", valid[t] ? t : "obsidian");
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "obsidian");
+        }
       })();
     </script>
     <style>
-      :root {
-        --bg: #f7f6f4;
-        --surface: #ffffff;
-        --border: #e4e3df;
-        --border-strong: #d1cfc9;
-        --text: #242321;
-        --text-secondary: #5c5953;
-        --text-muted: #78746d;
-        --accent: #2a67b8;
-        --accent-hover: #1f5399;
-        --accent-soft: #eef4fc;
-        --err: #b83227;
-        --err-soft: #fdeceb;
-        --err-border: #f3c4c0;
-        --dot-on: #242321;
-        --dot-off: #d4d2ce;
-        --shadow: 0 8px 28px rgba(24, 23, 21, 0.06), 0 1px 3px rgba(24, 23, 21, 0.04);
-      }
+      :root,
+      :root[data-theme="obsidian"],
       :root[data-theme="dark"] {
-        --bg: #171716;
-        --surface: #20201e;
-        --border: #33332f;
-        --border-strong: #45443f;
-        --text: #f0efec;
-        --text-secondary: #bdbab3;
-        --text-muted: #939089;
-        --accent: #5e9cf0;
-        --accent-hover: #7bb0f5;
-        --accent-soft: rgba(94, 156, 240, 0.14);
-        --err: #f07b72;
-        --err-soft: rgba(240, 123, 114, 0.14);
-        --err-border: rgba(240, 123, 114, 0.32);
-        --dot-on: #f0efec;
-        --dot-off: #4a4945;
-        --shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+        color-scheme: dark;
+        --bg: #0b0d10;
+        --surface: #12151b;
+        --border: #252b37;
+        --border-strong: #343c4c;
+        --text: #f3f4f6;
+        --text-secondary: #a8b1c2;
+        --text-muted: #7f899d;
+        --accent: #3b82f6;
+        --accent-hover: #2563eb;
+        --accent-fg: #ffffff;
+        --accent-soft: #132238;
+        --err: #f87171;
+        --err-soft: #281416;
+        --err-border: #552429;
+        --dot-on: #3b82f6;
+        --dot-off: #2c3342;
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      }
+      :root[data-theme="aurora"] {
+        color-scheme: dark;
+        --bg: #0e0f14; --surface: #151720; --border: #2a2f40; --border-strong: #3a4157;
+        --text: #f4f5f8; --text-secondary: #adb3c7; --text-muted: #7f869d;
+        --accent: #6366f1; --accent-hover: #4f46e5; --accent-fg: #ffffff; --accent-soft: #1b1d36;
+        --dot-on: #6366f1; --dot-off: #31364a;
+      }
+      :root[data-theme="paper"],
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #f6f6f4; --surface: #ffffff; --border: #e2e2dc; --border-strong: #ccccbe;
+        --text: #18181b; --text-secondary: #52525b; --text-muted: #71717a;
+        --accent: #1d4ed8; --accent-hover: #1e40af; --accent-fg: #ffffff; --accent-soft: #eff6ff;
+        --dot-on: #1d4ed8; --dot-off: #d4d4d8;
+        --shadow: 0 10px 28px rgba(24, 24, 27, 0.09);
+      }
+      :root[data-theme="amber"] {
+        color-scheme: dark;
+        --bg: #11100e; --surface: #181613; --border: #2e2923; --border-strong: #423b32;
+        --text: #f5f2ec; --text-secondary: #b9b1a3; --text-muted: #8a8173;
+        --accent: #d97706; --accent-hover: #b45309; --accent-fg: #ffffff; --accent-soft: #2a1f10;
+        --dot-on: #d97706; --dot-off: #3a332b;
+      }
+      :root[data-theme="emerald"] {
+        color-scheme: dark;
+        --bg: #0c100f; --surface: #121816; --border: #23302b; --border-strong: #32443d;
+        --text: #f1f5f3; --text-secondary: #a4b8b0; --text-muted: #72887f;
+        --accent: #10b981; --accent-hover: #059669; --accent-fg: #051610; --accent-soft: #0f261e;
+        --dot-on: #10b981; --dot-off: #273731;
+      }
+      :root[data-theme="rose"] {
+        color-scheme: dark;
+        --bg: #120f13; --surface: #19151b; --border: #2f2833; --border-strong: #433949;
+        --text: #f5f2f7; --text-secondary: #b9aec0; --text-muted: #8a7f91;
+        --accent: #e11d48; --accent-hover: #be123c; --accent-fg: #ffffff; --accent-soft: #2c141d;
+        --dot-on: #e11d48; --dot-off: #3a3040;
       }
       *, *::before, *::after { box-sizing: border-box; }
       body {
@@ -67,17 +97,35 @@
         padding: 24px;
         background: var(--bg);
         color: var(--text);
-        font: 14px/1.5 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font: 14.5px/1.55 "SF Pro Display", "Segoe UI Variable Display", "Segoe UI Variable", "Plus Jakarta Sans", "Geist", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        letter-spacing: -0.008em;
         -webkit-font-smoothing: antialiased;
+        overflow: hidden;
       }
       .auth-card {
         width: 100%;
-        max-width: 392px;
+        max-width: 412px;
         background: var(--surface);
         border: 1px solid var(--border);
-        border-radius: 14px;
-        padding: 32px 28px;
+        border-radius: 22px;
+        padding: 34px 30px;
         box-shadow: var(--shadow);
+        animation: card-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      @keyframes card-in {
+        from { opacity: 0; transform: translateY(18px) scale(0.96); }
+        to { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      .brand svg circle {
+        transform-box: fill-box;
+        transform-origin: center;
+      }
+      .brand svg .d-on {
+        animation: dot-glow 2.8s ease-in-out infinite;
+      }
+      @keyframes dot-glow {
+        0%, 100% { opacity: 0.9; transform: scale(1); }
+        50% { opacity: 1; transform: scale(1.16); }
       }
       .brand {
         display: flex;
@@ -89,40 +137,51 @@
       .brand .d-on { fill: var(--dot-on); }
       .brand .d-off { fill: var(--dot-off); }
       .brand-name { font-size: 17px; font-weight: 650; letter-spacing: -0.02em; }
-      h1 { margin: 0 0 6px; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }
-      .desc { margin: 0 0 22px; color: var(--text-secondary); font-size: 13.5px; }
-      .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
-      .label { font-size: 12.5px; font-weight: 550; color: var(--text-secondary); }
+      h1 { margin: 0 0 6px; font-size: 24px; font-weight: 760; letter-spacing: -0.032em; }
+      .desc { margin: 0 0 22px; color: var(--text-secondary); font-size: 14px; }
+      .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+      .label { font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
       input {
-        height: 38px;
-        padding: 0 12px;
+        height: 42px;
+        padding: 0 15px;
         border: 1px solid var(--border-strong);
-        border-radius: 7px;
+        border-radius: 14px;
         background: var(--surface);
         color: var(--text);
         font: inherit;
         font-size: 14px;
+        transition: border-color 0.18s ease, box-shadow 0.22s ease;
       }
       input:focus {
         outline: none;
         border-color: var(--accent);
-        box-shadow: 0 0 0 3px var(--accent-soft);
+        box-shadow: 0 0 0 4px var(--accent-soft), 0 0 16px -4px var(--accent);
       }
       .btn {
         width: 100%;
-        height: 40px;
-        margin-top: 6px;
-        border: none;
-        border-radius: 7px;
+        height: 42px;
+        margin-top: 8px;
+        border: 1px solid var(--accent);
+        border-radius: 999px;
         background: var(--accent);
-        color: #fff;
+        color: var(--accent-fg);
         font: inherit;
-        font-size: 14px;
+        font-size: 14.5px;
         font-weight: 600;
         cursor: pointer;
-        transition: background-color 0.12s ease;
+        transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
       }
-      .btn:hover:not(:disabled) { background: var(--accent-hover); }
+      .btn:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); transform: translateY(-1px); }
+      .btn:active:not(:disabled) { transform: scale(0.98); }
+      @media (prefers-reduced-motion: reduce) {
+        body::before, .auth-card, .brand svg .d-on { animation: none !important; }
+      }
+      html.is-golden *, html.is-golden *::before, html.is-golden *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+      html.is-golden body::before { filter: none !important; }
+      html.is-golden .auth-card { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
       .btn:disabled { opacity: 0.6; cursor: not-allowed; }
       .btn-secondary {
         background: transparent;
@@ -170,11 +229,11 @@
           <circle cx="12" cy="20" r="2.6" class="d-on" />
           <circle cx="20" cy="20" r="2.6" class="d-off" />
         </svg>
-        <span class="brand-name">StealthScale</span>
+        <span class="brand-name">Console</span>
       </div>
 
       <h1 id="title">Sign in</h1>
-      <p class="desc" id="desc">Enter your administrator credentials to access the control console.</p>
+      <p class="desc" id="desc">Enter your administrator credentials to sign in.</p>
 
       <div id="errorBox" class="error" hidden></div>
 
@@ -200,7 +259,7 @@
         <form id="keyForm">
           <label class="field">
             <span class="label">API key</span>
-            <input id="apiKeyInput" class="mono" type="password" placeholder="hskey-api-..." autocomplete="off" />
+            <input id="apiKeyInput" class="mono" type="password" placeholder="API key" autocomplete="off" />
           </label>
           <button type="submit" class="btn btn-secondary">Continue with API key</button>
         </form>
@@ -230,7 +289,7 @@
             if (d && d.setupRequired) {
               setupMode = true;
               titleEl.textContent = "Create admin account";
-              descEl.textContent = "First-run setup: create credentials to protect the StealthScale admin console.";
+              descEl.textContent = "First-run setup: create administrator credentials.";
               submitBtn.textContent = "Create account";
               confirmWrap.hidden = false;
               confirmInput.required = true;
@@ -275,7 +334,7 @@
             showError("Enter an API key.");
             return;
           }
-          try { localStorage.setItem("stscale_apikey", key); } catch (err) {}
+          try { sessionStorage.setItem("stscale_apikey", key); } catch (err) {}
           location.href = "./";
         });
       })();

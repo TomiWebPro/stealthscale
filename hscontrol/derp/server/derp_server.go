@@ -147,7 +147,7 @@ func (d *DERPServer) DERPHandler(
 	writer http.ResponseWriter,
 	req *http.Request,
 ) {
-	log.Trace().Caller().Msgf("/derp request from %v", req.RemoteAddr)
+	log.Trace().Caller().Msg("received /derp request")
 	upgrade := strings.ToLower(req.Header.Get("Upgrade"))
 
 	if upgrade != "websocket" && upgrade != "derp" {
@@ -263,7 +263,7 @@ func (d *DERPServer) servePlain(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	log.Trace().Caller().Msgf("hijacked connection from %v", req.RemoteAddr)
+	log.Trace().Caller().Msg("hijacked /derp connection")
 
 	if !fastStart {
 		pubKey := d.key.Public()
@@ -358,12 +358,15 @@ func DERPBootstrapDNSHandler(
 	}
 }
 
-// ServeSTUN starts a STUN server on the configured addr.
-func (d *DERPServer) ServeSTUN() {
-	packetConn, err := new(net.ListenConfig).ListenPacket(context.Background(), "udp", d.cfg.STUNAddr)
+// ServeSTUN starts a STUN server on the configured addr, respecting ctx for
+// shutdown and gating every response on allow() when non-nil so STUN stays
+// silent whenever stealth enforcement is unsatisfied (fail-closed).
+func (d *DERPServer) ServeSTUN(ctx context.Context, allow func() bool) {
+	packetConn, err := new(net.ListenConfig).ListenPacket(ctx, "udp", d.cfg.STUNAddr)
 	if err != nil {
 		log.Fatal().Msgf("failed to open STUN listener: %v", err)
 	}
+	defer packetConn.Close()
 
 	log.Info().Msgf("stun server started at %s", packetConn.LocalAddr())
 
@@ -372,10 +375,15 @@ func (d *DERPServer) ServeSTUN() {
 		log.Fatal().Msg("stun listener is not a UDP listener")
 	}
 
-	serverSTUNListener(context.Background(), udpConn)
+	go func() {
+		<-ctx.Done()
+		_ = udpConn.Close()
+	}()
+
+	serverSTUNListener(ctx, udpConn, allow)
 }
 
-func serverSTUNListener(ctx context.Context, packetConn *net.UDPConn) {
+func serverSTUNListener(ctx context.Context, packetConn *net.UDPConn, allow func() bool) {
 	var buf [64 << 10]byte
 
 	for {
@@ -397,7 +405,12 @@ func serverSTUNListener(ctx context.Context, packetConn *net.UDPConn) {
 			continue
 		}
 
-		log.Trace().Caller().Msgf("stun request from %v", udpAddr)
+		if allow != nil && !allow() {
+			log.Trace().Caller().Msg("dropping stun packet: stealth gate closed")
+			continue
+		}
+
+		log.Trace().Caller().Msgf("stun request received")
 
 		pkt := buf[:bytesRead]
 		if !stun.Is(pkt) {

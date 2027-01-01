@@ -1,18 +1,18 @@
-# StealthScale Windows installer — native named-pipe service without Docker.
+﻿# StealthScale Windows installer — friendly client join or native server service.
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File install.ps1 [-BinaryPath .\stscale.exe] [-ConfigPath .\config.yaml] [-LaunchAtStartup]
+#   # Join an existing network with a Magic String (easiest — no Docker, no server setup):
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Join [-BinaryPath .\stscale.exe]
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Join -MagicFile .\invite.txt
 #
-# This script:
-#   - Copies stscale.exe to $env:ProgramFiles\stealthscale\
-#   - Installs config to $env:ProgramData\stealthscale\config.yaml (if not exists)
-#   - Creates a Windows service via sc.exe (fallback) or New-Service
-#   - Optionally creates a Run registry key for --tray autostart (when tray is implemented)
-#   - Does NOT require Docker.
+#   # Install as a native Windows server service:
+#   powershell -ExecutionPolicy Bypass -File install.ps1 [-BinaryPath .\stscale.exe] [-ConfigPath .\config.yaml] [-LaunchAtStartup]
 
 param(
     [string]$BinaryPath = ".\stscale.exe",
     [string]$ConfigPath = ".\config.yaml",
-    [switch]$LaunchAtStartup
+    [switch]$LaunchAtStartup,
+    [switch]$Join,
+    [string]$MagicFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +44,21 @@ if (-not (Test-Path $BinaryPath)) {
 
 Write-Host "[*] Copying binary to $binDst"
 Copy-Item -Path $BinaryPath -Destination $binDst -Force
+
+if ($Join -or $MagicFile -ne "") {
+    Write-Host ""
+    Write-Host "============================================"
+    Write-Host "  Ready to join a StealthScale network!"
+    Write-Host "============================================"
+    Write-Host "[*] You can reconnect anytime later by running: `"$binDst`" join"
+    Write-Host ""
+    if ($MagicFile -ne "") {
+        & $binDst join --file $MagicFile
+    } else {
+        & $binDst join
+    }
+    exit $LASTEXITCODE
+}
 
 if (Test-Path $configDst) {
     Write-Host "[*] $configDst already exists, not overwriting"
@@ -115,6 +130,9 @@ if ($LaunchAtStartup) {
 }
 
 Write-Host "[*] Done."
+Write-Host "[*] Open the friendly WebUI to create your admin login, pick your decoy site, and share a Magic String:"
+Write-Host "    http://127.0.0.1:8080/web"
+Write-Host "[*] To join another network from this PC, run: `"$binDst`" join"
 Write-Host "[*] Service: sc.exe query $serviceName"
 Write-Host "[*] Logs: event viewer or $configDir\logs"
 Write-Host "[*] CLI: `"$binDst`" --address npipe:////./pipe/stealthscale nodes list"

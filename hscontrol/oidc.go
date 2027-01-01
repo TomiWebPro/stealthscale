@@ -19,6 +19,7 @@ import (
 	"github.com/tomiwebpro/stealthscale/hscontrol/types"
 	"github.com/tomiwebpro/stealthscale/hscontrol/types/change"
 	"github.com/tomiwebpro/stealthscale/hscontrol/util"
+	"github.com/tomiwebpro/stealthscale/hscontrol/xray"
 	"golang.org/x/oauth2"
 	"tailscale.com/util/rands"
 )
@@ -77,6 +78,29 @@ type AuthProviderOIDC struct {
 
 	oidcProvider *oidc.Provider
 	oauth2Config *oauth2.Config
+	httpClient   *http.Client
+}
+
+func (a *AuthProviderOIDC) oidcCtx(ctx context.Context) context.Context {
+	if a.httpClient != nil {
+		return oidc.ClientContext(ctx, a.httpClient)
+	}
+	return ctx
+}
+
+func newOIDCHTTPClient(proxyURL string) (*http.Client, error) {
+	dial, err := xray.NewDecoyDialer(proxyURL, false)
+	if err != nil {
+		return nil, fmt.Errorf("configuring oidc.proxy_url: %w", err)
+	}
+	tr := &http.Transport{
+		DialContext: dial,
+		Proxy:       nil, // never fall back to ambient HTTP_PROXY when explicit proxyURL is managed
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   30 * time.Second,
+	}, nil
 }
 
 func NewAuthProviderOIDC(
@@ -85,6 +109,15 @@ func NewAuthProviderOIDC(
 	serverURL string,
 	cfg *types.OIDCConfig,
 ) (*AuthProviderOIDC, error) {
+	var httpClient *http.Client
+	if strings.TrimSpace(cfg.ProxyURL) != "" {
+		var err error
+		httpClient, err = newOIDCHTTPClient(cfg.ProxyURL)
+		if err != nil {
+			return nil, err
+		}
+		ctx = oidc.ClientContext(ctx, httpClient)
+	}
 	// Use the caller's context (bounded, see app.go) so a slow or unreachable
 	// issuer fails discovery within the timeout instead of hanging startup.
 	oidcProvider, err := oidc.NewProvider(ctx, cfg.Issuer)
@@ -114,6 +147,7 @@ func NewAuthProviderOIDC(
 
 		oidcProvider: oidcProvider,
 		oauth2Config: oauth2Config,
+		httpClient:   httpClient,
 	}, nil
 }
 
@@ -289,7 +323,7 @@ func (a *AuthProviderOIDC) OIDCCallbackHandler(
 	// https://openid.net/specs/openid-connect-core-1_0.html#UserInfo
 	var userinfo *oidc.UserInfo
 
-	userinfo, err = a.oidcProvider.UserInfo(req.Context(), oauth2.StaticTokenSource(oauth2Token))
+	userinfo, err = a.oidcProvider.UserInfo(a.oidcCtx(req.Context()), oauth2.StaticTokenSource(oauth2Token))
 	if err != nil {
 		util.LogErr(err, "could not get userinfo; only using claims from id token")
 	}
@@ -480,7 +514,7 @@ func (a *AuthProviderOIDC) getOauth2Token(
 		}
 	}
 
-	oauth2Token, err := a.oauth2Config.Exchange(ctx, code, exchangeOpts...)
+	oauth2Token, err := a.oauth2Config.Exchange(a.oidcCtx(ctx), code, exchangeOpts...)
 	if err != nil {
 		return nil, NewHTTPError(http.StatusForbidden, "invalid code", fmt.Errorf("exchanging code for token: %w", err))
 	}
@@ -500,7 +534,7 @@ func (a *AuthProviderOIDC) extractIDToken(
 
 	verifier := a.oidcProvider.Verifier(&oidc.Config{ClientID: a.cfg.ClientID})
 
-	idToken, err := verifier.Verify(ctx, rawIDToken)
+	idToken, err := verifier.Verify(a.oidcCtx(ctx), rawIDToken)
 	if err != nil {
 		return nil, NewHTTPError(http.StatusForbidden, "failed to verify id_token", fmt.Errorf("verifying ID token: %w", err))
 	}

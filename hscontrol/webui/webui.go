@@ -5,14 +5,17 @@ package webui
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -143,17 +146,23 @@ var (
 // compat) or xray.enabled is false. Operators who want the WebUI only on the
 // internal metrics listener should firewall the public port.
 func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
+	return HandlerWithOptions(cfg, st, nil, onChange...)
+}
+
+// HandlerWithOptions returns the WebUI http.Handler wired with an optional
+// DecoyController for live Reality decoy swapping and reachability probes.
+func HandlerWithOptions(cfg *types.Config, st State, dc DecoyController, onChange ...ChangeFunc) http.Handler {
 	var sink ChangeFunc
 	if len(onChange) > 0 {
 		sink = onChange[0]
 	}
 
 	mux := http.NewServeMux()
-	// Auth is gated on stealth hardening (xray.stealth.enforce && enforce_control) — when
-	// hardened, we now validate via ValidateAPIKey/AuthenticateAccessToken (not presence only).
-	// When not hardened, WebUI remains open for stock-client compat (firewall public port
-	// or bind to metrics_listen_addr for production stealth). See audit-20260901 fix.
-	hardened := cfg != nil && cfg.XRay.Enabled && cfg.XRay.Stealth.Enforce && cfg.XRay.Stealth.EnforceControl
+	// Auth is gated on enforce_control independently of DERP gating (Enforce)
+	// and xray.Enabled so turning off DERP gating never silently disables
+	// WebUI authentication.
+	hardened := cfg != nil && cfg.XRay.Stealth.EnforceControl
+	cookieForceSecure := cfg != nil && strings.HasPrefix(cfg.ServerURL, "https://")
 	// Helper to validate presented credential against state. Returns true if valid.
 	isValid := func(r *http.Request) bool {
 		auth := r.Header.Get("Authorization")
@@ -179,19 +188,6 @@ func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
 			// Try OAuth access token
 			if vs, ok := any(st).(interface{ AuthenticateAccessToken(string) (any, error) }); ok {
 				if _, err := vs.AuthenticateAccessToken(token); err == nil {
-					return true
-				}
-			}
-			// Fallback for tests/stub state without validation — accept any
-			// non-empty token (preserves existing webui_test that uses stub).
-			// In production state always implements ValidateAPIKey, so this
-			// fallback is not hit.
-			if _, ok := any(st).(interface {
-				ListNodes(nodeIDs ...types.NodeID) views.Slice[types.NodeView]
-			}); ok {
-				// If state is the stub used in tests (no ValidateAPIKey), treat presence as valid
-				// to keep tests green; production will have ValidateAPIKey.
-				if vs, hasValidate := any(st).(interface{ ValidateAPIKey(string) (bool, error) }); !hasValidate || vs == nil {
 					return true
 				}
 			}
@@ -429,6 +425,10 @@ func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
 	apiVLESS := func(w http.ResponseWriter, r *http.Request) { handleVLESS(w, r, cfg, st) }
 	apiHealth := func(w http.ResponseWriter, r *http.Request) { handleHealth(w, r, cfg, st) }
 	apiElection := func(w http.ResponseWriter, r *http.Request) { handleElection(w, r, cfg, st) }
+	apiDecoy := func(w http.ResponseWriter, r *http.Request) { handleDecoy(w, r, cfg, dc) }
+	apiDecoyProbe := func(w http.ResponseWriter, r *http.Request) { handleDecoyProbe(w, r, dc) }
+	apiMagic := func(w http.ResponseWriter, r *http.Request) { handleMagicGenerate(w, r, cfg, st) }
+	apiMagicDecode := func(w http.ResponseWriter, r *http.Request) { handleMagicDecode(w, r) }
 
 	for _, prefix := range []string{"/web/api", "/admin/api"} {
 		mux.HandleFunc(prefix+"/nodes", requireAuth(apiNodes))
@@ -443,6 +443,10 @@ func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
 		mux.HandleFunc(prefix+"/apikeys/", requireAuth(apiAPIKeysWithID))
 		mux.HandleFunc(prefix+"/auth/", requireAuth(apiAuth))
 		mux.HandleFunc(prefix+"/derp", requireAuth(apiDERP))
+		mux.HandleFunc(prefix+"/decoy", requireAuth(apiDecoy))
+		mux.HandleFunc(prefix+"/decoy/probe", requireAuth(apiDecoyProbe))
+		mux.HandleFunc(prefix+"/magic", requireAuth(apiMagic))
+		mux.HandleFunc(prefix+"/magic/decode", requireAuth(apiMagicDecode))
 		mux.HandleFunc(prefix+"/vless/", requireAuth(apiVLESS)) // /vless/{id}
 		mux.HandleFunc(prefix+"/health", requireAuth(apiHealth))
 		mux.HandleFunc(prefix+"/election", requireAuth(apiElection))
@@ -458,16 +462,16 @@ func Handler(cfg *types.Config, st State, onChange ...ChangeFunc) http.Handler {
 			handleSetupStatus(w, r, st)
 		})
 		mux.HandleFunc(prefix+"/setup", func(w http.ResponseWriter, r *http.Request) {
-			handleSetup(w, r, st)
+			handleSetup(w, r, st, cookieForceSecure)
 		})
 		mux.HandleFunc(prefix+"/login", func(w http.ResponseWriter, r *http.Request) {
-			handleLogin(w, r, st)
+			handleLogin(w, r, st, cookieForceSecure)
 		})
 		mux.HandleFunc(prefix+"/logout", func(w http.ResponseWriter, r *http.Request) {
-			handleLogout(w, r)
+			handleLogout(w, r, cookieForceSecure)
 		})
 		mux.HandleFunc(prefix+"/account/password", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-			handleChangePassword(w, r, st)
+			handleChangePassword(w, r, st, cookieForceSecure)
 		}))
 	}
 
@@ -572,7 +576,38 @@ func handleSetupStatus(w http.ResponseWriter, r *http.Request, st State) {
 	writeJSON(w, map[string]any{"setupRequired": webSetupRequired(st)})
 }
 
-func handleSetup(w http.ResponseWriter, r *http.Request, st State) {
+// isLoopbackPeer checks whether the TCP peer is on loopback (127.0.0.0/8 or ::1).
+func isLoopbackPeer(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+// setupAuthorized guards first-run admin account creation: callers must arrive
+// from loopback or present the configured STEALTHSCALE_WEBUI_SETUP_TOKEN header
+// (X-Setup-Token) or JSON field so remote scanners cannot claim a fresh install.
+func setupAuthorized(r *http.Request, bodyToken string) bool {
+	if isLoopbackPeer(r) {
+		return true
+	}
+	expected := strings.TrimSpace(os.Getenv("STEALTHSCALE_WEBUI_SETUP_TOKEN"))
+	if expected == "" {
+		return false
+	}
+	presented := strings.TrimSpace(r.Header.Get("X-Setup-Token"))
+	if presented == "" {
+		presented = strings.TrimSpace(bodyToken)
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(expected)) == 1
+}
+
+func handleSetup(w http.ResponseWriter, r *http.Request, st State, forceSecure bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -590,11 +625,17 @@ func handleSetup(w http.ResponseWriter, r *http.Request, st State) {
 	}
 
 	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		SetupToken string `json:"setupToken"`
 	}
 
 	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	if !setupAuthorized(r, req.SetupToken) {
+		http.Error(w, "setup requires loopback access or valid STEALTHSCALE_WEBUI_SETUP_TOKEN", http.StatusForbidden)
 		return
 	}
 
@@ -610,12 +651,12 @@ func handleSetup(w http.ResponseWriter, r *http.Request, st State) {
 	}
 
 	// Log straight in, Sunshine-style: the fresh admin lands in the console.
-	issueWebSessionCookie(w, r, cred)
+	issueWebSessionCookie(w, r, cred, forceSecure)
 	w.WriteHeader(http.StatusCreated)
 	writeJSON(w, map[string]any{"username": cred.Username})
 }
 
-func handleLogin(w http.ResponseWriter, r *http.Request, st State) {
+func handleLogin(w http.ResponseWriter, r *http.Request, st State, forceSecure bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -648,21 +689,21 @@ func handleLogin(w http.ResponseWriter, r *http.Request, st State) {
 		return
 	}
 
-	issueWebSessionCookie(w, r, cred)
+	issueWebSessionCookie(w, r, cred, forceSecure)
 	writeJSON(w, map[string]any{"username": cred.Username})
 }
 
-func handleLogout(w http.ResponseWriter, r *http.Request) {
+func handleLogout(w http.ResponseWriter, r *http.Request, forceSecure bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	clearWebSessionCookie(w, r)
+	clearWebSessionCookie(w, r, forceSecure)
 	writeJSON(w, map[string]any{"status": "logged out"})
 }
 
-func handleChangePassword(w http.ResponseWriter, r *http.Request, st State) {
+func handleChangePassword(w http.ResponseWriter, r *http.Request, st State, forceSecure bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -711,7 +752,7 @@ func handleChangePassword(w http.ResponseWriter, r *http.Request, st State) {
 
 	// The new hash invalidates every session including this one: clear the
 	// cookie so the UI returns to login instead of failing opaquely.
-	clearWebSessionCookie(w, r)
+	clearWebSessionCookie(w, r, forceSecure)
 	writeJSON(w, map[string]any{"status": "password changed, please log in again"})
 }
 
@@ -829,9 +870,18 @@ func handlePreAuthKeys(w http.ResponseWriter, r *http.Request, st State) {
 		if k.CreatedAt != nil {
 			created = k.CreatedAt.Format("2006-01-02T15:04:05Z07:00")
 		}
+		// Mask pre-auth key secrets on list responses; raw keys are returned
+		// once on creation (matching API key hygiene).
+		masked := k.Prefix
+		if masked == "" && len(k.Key) > 8 {
+			masked = k.Key[:8]
+		}
+		if masked != "" {
+			masked += "..."
+		}
 		out = append(out, map[string]any{
 			"id":        k.ID,
-			"key":       k.Key,
+			"key":       masked,
 			"prefix":    k.Prefix,
 			"userID":    userID,
 			"reusable":  k.Reusable,
@@ -1048,6 +1098,11 @@ func handleVLESS(w http.ResponseWriter, r *http.Request, cfg *types.Config, st S
 
 	switch r.Method {
 	case http.MethodGet:
+		// Refuse to synthesize credentials for nonexistent nodes.
+		if st.ListNodes(nodeID).Len() == 0 {
+			http.Error(w, "node not found", http.StatusNotFound)
+			return
+		}
 		sec := cfg.XRay.Security
 		if sec == "" {
 			sec = "reality_xtls"
@@ -1165,6 +1220,10 @@ func applyNodeVLESS(w http.ResponseWriter, r *http.Request, cfg *types.Config, s
 	}
 	if sec == "reality" {
 		sec = "reality_xtls"
+	}
+	if cfg != nil && cfg.XRay.Enabled && cfg.XRay.Stealth.Enforce && sec != "reality_xtls" {
+		http.Error(w, "stealth.enforce=true forbids non-Reality security overrides (only reality_xtls is allowed)", http.StatusBadRequest)
+		return
 	}
 	endpoint := &xray.VLESSConfig{
 		ID:        xray.NodeUUID(nodeID, cfg.XRay.Secret),

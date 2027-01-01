@@ -29,9 +29,9 @@ func TestIsStealthSatisfied(t *testing.T) {
 		{"nil config", nil, true},
 		{"xray disabled", xray(false, "reality_xtls", true), true},
 		{"stealth not enforced", xray(true, "none", false), true},
-		{"reality_xtls enforced", xray(true, "reality_xtls", true), true},
-		{"reality alias enforced", xray(true, "reality", true), true},
-		{"empty security defaults to reality_xtls", xray(true, "", true), true},
+		{"reality_xtls enforced without runtime checker fails closed", xray(true, "reality_xtls", true), false},
+		{"reality alias enforced without runtime checker fails closed", xray(true, "reality", true), false},
+		{"empty security enforced without runtime checker fails closed", xray(true, "", true), false},
 		{"none enforced fails closed", xray(true, "none", true), false},
 		{"tls enforced fails closed", xray(true, "tls", true), false},
 		{"xtls enforced fails closed", xray(true, "xtls", true), false},
@@ -50,7 +50,13 @@ func TestShouldIncludeDERP(t *testing.T) {
 	assert.False(t, ShouldIncludeDERP(cfg), "enforced non-stealth transport must suppress DERP")
 
 	cfg.XRay.Security = "reality_xtls"
-	assert.True(t, ShouldIncludeDERP(cfg), "stealth transport keeps DERP available")
+	assert.False(t, ShouldIncludeDERP(cfg), "enforced without runtime checker must fail closed")
+
+	c := stealth.New(&cfg.XRay)
+	SetStealthChecker(c)
+	t.Cleanup(func() { SetStealthChecker(nil) })
+	c.SetReady(true)
+	assert.True(t, ShouldIncludeDERP(cfg), "stealth transport with ready runtime checker keeps DERP available")
 }
 
 // --- Runtime stealth checker (globalChecker) wiring ----------------------
@@ -79,8 +85,8 @@ func fullConfig(cfg *types.XRayConfig) *types.Config {
 func TestRuntimeStealthCheckerAuthoritative(t *testing.T) {
 	cfg := xray(true, "reality_xtls", true)
 
-	// Config-only fallback is optimistic for reality_xtls...
-	assert.True(t, IsStealthSatisfied(cfg))
+	// Without a runtime checker, enforced mode always fails closed (even for reality_xtls).
+	assert.False(t, IsStealthSatisfied(cfg))
 
 	c := stealth.New(cfg)
 	SetStealthChecker(c)
@@ -132,8 +138,8 @@ func TestMarkStealthReadyWithoutCheckerIsNoOp(t *testing.T) {
 	assert.NotPanics(t, MarkStealthReady)
 	assert.False(t, IsStealthSatisfied(xray(true, "none", true)),
 		"config-only path still fails closed for enforced non-stealth transport")
-	assert.True(t, IsStealthSatisfied(xray(true, "reality_xtls", true)),
-		"config-only path still optimistic for reality_xtls")
+	assert.False(t, IsStealthSatisfied(xray(true, "reality_xtls", true)),
+		"config-only path must fail closed without a runtime checker")
 }
 
 func TestRuntimeStealthCheckerConcurrent(t *testing.T) {

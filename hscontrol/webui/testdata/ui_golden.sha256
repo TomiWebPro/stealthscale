@@ -1,0 +1,8 @@
+# StealthScale UI Golden SHA-256 manifest (platform=windows-amd64)
+# PNG screenshots are NEVER committed or uploaded — CI reproduces them and verifies these SHA-256 digests.
+33e12cb4a2f11dbfee462b0cdec036ad4dcf9ccb048a9a777c96f85e0d5273a2  auth-obsidian.png
+eb0651c523de9af96c4f9645bf92ace777d1864a76acdbd5716689378a739c47  decoy-obsidian.png
+dd64293d56e30861413dd180bdb6ad16ca6ea4cdebb588c7d56f5747139f22ae  derp-aurora.png
+9556491fbd75c30f971c267ccb0edf55e7e66f8e4437eeaaa754c3ba46c19aeb  nodes-obsidian.png
+fdc19611f1248d53914cd13d66576c6c1b901044a5b9b110196c796da613cc92  nodes-paper.png
+d312a277ec90b5729c08f2253f7bdaec7ea6f7e9df371b4bccb182a024a237d9  onboarding-obsidian.png

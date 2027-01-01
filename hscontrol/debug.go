@@ -208,7 +208,7 @@ func (h *StealthScale) debugHTTPServer() *http.Server {
 	}
 
 	debug.URL("/metrics", "Prometheus metrics")
-	debugMux.Handle("/metrics", promhttp.Handler())
+	debugMux.Handle("/metrics", protectedDebugHandler(promhttp.Handler()))
 
 	debugHTTPServer := &http.Server{
 		Addr:         h.cfg.MetricsAddr,
@@ -370,8 +370,15 @@ func (h *StealthScale) doPing(ctx context.Context, query string) *templates.Ping
 	defer h.state.CancelPing(pingID)
 
 	// The callback hits /machine/ping-response on the main TLS router,
-	// not the noise chain, so URLIsNoise stays false. Operators running
-	// server_url over plain HTTP are on their own — don't do that.
+	// not the noise chain, so URLIsNoise stays false. Refuse plain HTTP
+	// callbacks when stealth control enforcement is enabled.
+	if h.cfg.XRay.Enabled && h.cfg.XRay.Stealth.EnforceControl && !strings.HasPrefix(h.cfg.ServerURL, "https://") {
+		return &templates.PingResult{
+			Status:  "error",
+			NodeID:  nodeID,
+			Message: "Refusing plaintext HTTP ping callback while stealth.enforce_control is enabled.",
+		}
+	}
 	callbackURL := h.cfg.ServerURL + "/machine/ping-response?id=" + pingID
 	h.Change(change.PingNode(nodeID, &tailcfg.PingRequest{
 		URL: callbackURL,

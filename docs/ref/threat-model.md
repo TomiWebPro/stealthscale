@@ -1,78 +1,124 @@
 # Threat Model — Reality Deployment
 
-This document audits the stealth properties of StealthScale's `reality_xtls`
-transport (`VLESS + Reality` via `github.com/xtls/reality` + `utls`) and what
-remains visible to an observer.
+This document tracks the stealth properties of StealthScale's `reality_xtls`
+transport (`VLESS + Reality` via `github.com/xtls/reality` + `utls`), the
+hardened defaults that keep the host unexposed, and what remains visible to an
+observer.
 
-## What Reality hides
+## What Reality and the hardened defaults hide
 
-- **Per-node VLESS listeners** (`xray.listen_addr` + `listen_port`…`max_listen_port`)
-  are wrapped with `xtls/reality` (`hscontrol/xray/server.go:165`
-  `buildRealityConfig` → `reality.Server`). The TLS handshake is stolen from the
-  decoy dest (`xray.reality.dest`, default `www.cloudflare.com:443` with second
-  decoy `www.microsoft.com:443`; `server_names` includes both plus bare domains).
-  A scanner sees the decoy's real certificate (Cloudflare/Microsoft) via
-  `openssl s_client -servername www.cloudflare.com`, not a StealthScale cert.
-  `uTLS` (`hscontrol/xray/reality_client.go:175` `RealityUClient`, `hscontrol/xray/client.go:205` `fpToClientHelloID`) shapes the ClientHello (`chrome`, `firefox`, `safari`, `ios`, `randomized`) so JA3/JA4 is a browser, not Go.
-- **Noise is inside VLESS**: the Tailscale `controlbase` handshake runs over the
-  authenticated VLESS stream (`hscontrol/servertest/xray_vless_test.go`), not on
-  the wire.
-- **DERP is fail-closed** (`hscontrol/stealth/stealth.go`, `hscontrol/derp/stealth.go`, `hscontrol/app.go:247` `gateDERPOnStealth`): when `xray.stealth.enforce:true` (default) and the Reality transport is not ready, `MapResponse.DERPMap` is empty and `/derp`/`/bootstrap-dns` return `421`. No fingerprintable relay is offered to a non-Reality probe.
+- **Single shared `:443` Reality listener** (`hscontrol/xray/server.go`
+  `buildRealityConfig` → `reality.Server`): steals the live TLS handshake of
+  `xray.reality.dest` (default `www.cloudflare.com:443`).
+  `xray.reality.server_names` defaults strictly to `["www.cloudflare.com", "cloudflare.com"]`
+  and validation rejects unrelated SNIs (e.g. `www.microsoft.com` paired with
+  `www.cloudflare.com:443`) so active probes cannot provoke an SNI-mismatch
+  TLS alert.
+- **Vision packet-length padding, chaff & post-handshake ticket mimicry**
+  (`hscontrol/xray/vision.go`, `hscontrol/xray/decoy.go`):
+  - `flow=xtls-rprx-vision` is implemented for exit TCP and DNS streams (and
+    auto-enabled on `reality_xtls`). Handshake/TLS-in-TLS frames are padded to
+    randomized `[900..1400]` bytes, small packets (`<512B`, including DNS
+    queries) receive randomized padding, and jittered cover/chaff frames
+    (`visionCmdChaff`) obscure request/response correlation.
+  - `PrimePostHandshakeRecordsLens` replaces `reality.DetectPostHandshakeRecordsLens`
+    and probes `dest` strictly through `rc.DialContext` so `xtls/reality` replays
+    authentic `NewSessionTicket` record counts and lengths on the very first
+    handshake without leaking the server's IP.
+  - On failed Reality verification with a real decoy cert, `spiderDecoy`
+    (`hscontrol/xray/reality_client.go`) honors negotiated ALPN (`h2` vs
+    `http/1.1`), sends browser-matching headers (`User-Agent`, `Accept-Language`,
+    `Sec-Fetch-*`), and fetches `SpiderX` plus up to 3 same-origin assets with
+    randomized pacing (zero redirects, zero external hosts, 64 KiB/3 s cap).
+- **Zero direct decoy egress (optional strict proxy)** (`hscontrol/xray/decoy.go`):
+  `xray.reality.decoy_proxy` (`socks5://`, `socks5h://`, `http://`, `https://`)
+  routes `MirrorConn`, `ProbeRealityDest`, and post-handshake ticket priming
+  through an upstream proxy with remote DNS (`socks5h://`) and zero direct
+  fallback; `require_decoy_proxy: true` fails closed if unset or unreachable.
+- **Replay, downgrade & short-ID hardening**: `reality.Config` enforces
+  `MinClientVer: [1, 0, 0]` and `MaxTimeDiff: 2m`. When `xray.stealth.enforce: true`
+  (default), server startup and per-node WebUI overrides reject non-`reality_xtls`
+  modes and empty/all-zero `short_id`/`short_ids`.
+- **Control-plane, ACME & OIDC suppression**: `listen_addr` and
+  `metrics_listen_addr` default to `127.0.0.1` (`Dockerfile` exposes only
+  `443/tcp`). When `xray.stealth.enforce_control: true` (default):
+  - `/ts2021`, `/version`, `/verify`, `/apple`, `/windows`, and OpenAPI/docs
+    routes return `404`.
+  - `tls_letsencrypt_hostname` fails closed unless
+    `tls_letsencrypt_allow_ct_exposure: true` (prevents accidental domain
+    publication in public CT logs).
+  - `oidc.issuer` fails closed unless `oidc.allow_external_in_stealth: true`;
+    when enabled, `oidc.proxy_url` routes discovery, token exchange, JWKS, and
+    userinfo calls through a proxy with zero direct fallback.
+- **Secret hygiene**: supports `xray.secret_path` /
+  `xray.reality.private_key_path` (POSIX `0600` check + `clear(buf)` zeroization),
+  `--authkey-file`, `--vless-uri-file`, and `--api-key-file` (accepting `-` for
+  stdin), emits warnings when secrets are passed via CLI argv, and redacts
+  `ShortID`, `ShortIDs`, `Secret`, `PrivateKey`, `DecoyProxy` credentials, and
+  `OIDC.ProxyURL` credentials in config dumps.
+- **Fail-closed DERP, STUN, telemetry, metrics & WebUI**: unchanged hardened
+  defaults (`disable_check_updates: true`, `logtail.enabled: false`,
+  `log.redact_client_ips: true`, no Google Fonts, unconditional
+  `Referrer-Policy: no-referrer`, `/metrics` restricted to loopback/CGNAT with
+  no `dest`/`sni` labels, decoupled WebUI auth, `sessionStorage` API keys,
+  loopback/token-guarded `/web/api/setup`).
 
-## What `enforce_control:false` still exposes
+## Routing network activity over VLESS+Reality+Vision
 
-- The control plane's **main `listen_addr`** (`hscontrol/app.go: Serve`) serves
-  the Tailscale Noise upgrade at `/ts2021` (`ts2021UpgradePath`) when
-  `xray.stealth.enforce_control:false` (old default). That endpoint is
-  fingerprintable as Tailscale/Headscale even though data-plane VLESS is stealth.
-- **Control-plane TLS** (`tls_letsencrypt_*`, `tls_cert_path`) is still plain
-  `crypto/tls`, not Reality. `hscontrol/xray/server.go:165` only covers per-node
-  VLESS listeners. To make the control plane indistinguishable from the decoy,
-  either (a) wrap `listen_addr` with `reality.Config` (same `Dest`/`ServerNames`/
-  `ShortIds`) or (b) place `server_url` behind a Reality-enabled reverse proxy
-  (e.g. Xray-core with `reality` inbound). `config-example.yaml:129` documents
-  the dual-decoy `reality.dest`/`server_names` for per-node listeners; the same
-  values should be used for the control-plane proxy.
-- **Security headers** (`hscontrol/app.go:247` `securityHeaders`) are skipped for
-  `controlPlanePaths` (`/ts2021`, `/key`, `/derp`, `/bootstrap-dns`, etc.) so
-  those responses don't advertise a browser-oriented header set (a fingerprint).
-  When `enforce_control:true`, `/ts2021` is not mounted and returns `404`
-  without `X-Frame-Options`/`CSP`.
-- **Debug** (`hscontrol/debug.go:12`) is loopback+Tailscale only; **OIDC**
-  (`hscontrol/oidc.go:12` `register_confirm` cookie) is not a stealth bypass.
+Enable `xray.exit_node.enabled: true` on the coordinator/exit node, then run:
 
-Set `xray.stealth.enforce_control:true` (now the default) so nodes must register
-over VLESS. Stock Tailscale clients cannot do this; use the StealthScale-patched
-client (`hscontrol/xray/client.go:57` `DialVLESS` + `RealityUClient`) or the
-unified `stscale up --vless-uri`.
+```shell
+# Local SOCKS5 + HTTP CONNECT + UDP/TCP DNS forwarder
+STEALTHSCALE_VLESS_URI="$(stscale nodes vless <id> --one-line)" \
+  stscale proxy --listen 127.0.0.1:1080 --dns-listen 127.0.0.1:5353
 
-## ShortId / ServerNames enumeration
+# Or kernel TUN interface (gVisor netstack -> VLESS+Reality+Vision; requires
+# root/CAP_NET_ADMIN on Unix or Administrator + wintun.dll on Windows)
+STEALTHSCALE_VLESS_URI="$(stscale nodes vless <id> --one-line)" \
+  stscale proxy --tun stscale0 --listen ""
+```
 
-- `xray.reality.short_ids` defaults to a single entry derived from
-  `xray.secret` via `HMAC(secret,"reality-sid")[:4]` (`hscontrol/types/config.go:277` `InitIdentity`). An operator may set `short_ids: ["", "0123456789ab"]` — empty `""` allows an empty ShortId. Only the listed ShortIds pass Reality verification; others are treated as probes and fall back to the decoy.
-- `xray.reality.server_names` defaults to `["www.cloudflare.com","www.microsoft.com","cloudflare.com","microsoft.com"]`. Clients must present an SNI in this set (or the dest host) or the Reality handshake fails and the connection is treated as a probe (real decoy cert is presented).
-- **Risk**: an active prober who knows a valid `ShortId`/`ServerName` can still probe. `xray.secret` makes `ShortId` unguessable; `ServerNames` should stay as the dual-decoy list, not a custom single domain that is easier to enumerate. Do not publish `xray.secret` or `private_key` (MPL-2.0 `xtls/reality` key).
+or pass `--socks-addr`, `--dns-addr`, and/or `--tun` to `stscale up`.
+Non-DNS UDP entering the TUN interface is dropped fail-closed (never leaked
+directly); port-53 DNS queries tunnel over VLESS+Reality+Vision to
+`xray.exit_node.dns_upstream` (default DoH).
 
-## xray.secret handling
+## Residual risks & operational notes
 
-- `hscontrol/xray/vless.go:152` `NodeUUID`/`NodePort` and `hscontrol/types/config.go:277` `Reality` keypair/`ShortId` are all `HMAC(secret, label)`-derived, so they are not enumerable by an outsider who knows the public namespace and sequential node IDs.
-- For `database.type: sqlite`, `xray.secret` is persisted to `filepath.Dir(db.sqlite)/.xray_secret` (`loadOrCreateSecret:332`). For `postgres`, `stateDir==""` and no local file exists, so **`xray.secret` must be set explicitly in `config.yaml`** (enforced in `validateServerConfig:770`; `stscale nodes vless` also errors). Generate with `openssl rand -hex 32`. Rotating the secret changes every node's UUID/port and `pbk`/`sid` — re-issue `vless://` URIs with `stscale nodes vless <id>` after rotation.
-- The CLI `stscale nodes vless` uses `types.ResolveXRayIdentity` which mirrors `LoadServerConfig`'s `InitIdentity(stateDir)` so the URI matches the server's listeners.
+- **TUN OS routing / privileges**: creating a real kernel TUN device requires
+  OS privileges (`CAP_NET_ADMIN`/root on Linux/macOS/FreeBSD, Administrator +
+  `wintun.dll` on Windows) and configuring OS routes/DNS to point at the TUN
+  interface.
+- **Proxy opt-in for decoy & OIDC**: `decoy_proxy` and `oidc.proxy_url` are
+  empty by default so single-node deployments boot without an external relay;
+  set `xray.reality.decoy_proxy` + `require_decoy_proxy: true` if the server IP
+  must never dial `dest` directly.
+- **Opt-in ACME / OIDC**: explicitly enabling
+  `tls_letsencrypt_allow_ct_exposure: true` or
+  `oidc.allow_external_in_stealth: true` re-introduces CT-log or external IdP
+  exposure by design.
+- **Client-side TLS resumption**: Reality authenticates via `SessionId`, so
+  clients cannot present a real TLS 1.3 PSK `pre_shared_key` on Reality
+  connections without modifying the Reality protocol; post-handshake
+  `NewSessionTicket` record lengths are matched server-side, and genuine
+  `ClientSessionCache` reuse is performed on decoy-probing sessions.
 
-## Probing and `xray.stealth.probe_interval`
+## CI Attack-Surface Audit
 
-- `xray.stealth.probe_interval`/`probe_timeout` (`hscontrol/types/config.go:697`, default `30s`/`5s`) are currently **reserved for future active probing** of the Reality dest (e.g. periodic `reality.DetectPostHandshakeRecordsLens` health checks). Today `stealth.Checker` is readiness-gated (transport serving → ready, otherwise fail-closed) and `stealth_ready` gauge (`stealthscale_stealth_ready`) is set by `hscontrol/app.go: Serve` after `StartXRayServer` and on shutdown. No active probe is run on the interval yet; the gauge is still useful for alerting (`curl http://<metrics_listen_addr>/metrics | grep stealth_ready`).
-- **Active probing risk**: a Reality server that actively dials its dest on every client connection could be detected via timing. The current `DetectPostHandshakeRecordsLens` is called once at `NewServer` (`go reality.DetectPostHandshakeRecordsLens(rc)`) and cached in `reality.GlobalPostHandshakeRecordsLens`; it dials the dest with `utls` once, not per-client. For the self-signed `127.0.0.1:0` test dest, `xray_test.go:290` `primeRealityLens` pre-populates the lens with `[]int{}` to avoid the 5s poll in `reality/tls.go:404`; production dests (`www.cloudflare.com:443` 2044-byte `EncryptedExtensions`) go through the real detection.
+CI enforces both static and dynamic regression checks:
 
-## Verification
-
-- `golangci-lint run --new-from-rev=HEAD~1 --timeout=5m` and `prek run --all-files` on `hscontrol/xray`/`hscontrol/types` Reality paths.
-- `hscontrol/xray/reality_client.go:79` `VerifyPeerCertificate` uses `reflect`+`unsafe` to read `peerCertificates` from `utls.Conn` (required because `utls` does not expose it). It checks `HMAC-SHA512(pub, authKey) == signature` for the temporary ed25519 cert; fallback is normal PKI verification. Reviewed for Go 1.26.5 `x509.Certificate` layout.
-
-## References
-
-- `hscontrol/xray/server.go:165` `buildRealityConfig`, `reality.Server` handling, `SessionTicketsDisabled:true` (avoids `tls: unexpected message` + `NewSessionTicket` replay).
-- `hscontrol/xray/reality_client.go:175` `RealityUClient` (SessionId AEAD, `VerifyPeerCertificate`).
-- `hscontrol/xray/client.go:57` `DialVLESS` (`vless://` URI `dest`/`pbk`/`sid`/`spx`/`fp` handling, `NodePort`/`NodeUUID` derivation).
-- `config-example.yaml:91` `xray.secret` persistence note, `config-example.yaml:129` `reality.dest` dual decoys.
-- `LICENSE:44` third-party MPL-2.0 (`github.com/xtls/reality`) and BSD-3-Clause (`utls`) attributions.
+- `scripts/stealth_audit.py` — 19 static checks covering external fonts,
+  mismatched default `server_names`, `disable_check_updates`, loopback defaults,
+  Dockerfile `EXPOSE`, `/metrics` protection, `short_id` logging, `hmac.Equal`,
+  `X-Forwarded-Proto`, `localStorage`, decoupled WebUI auth, STUN gating,
+  `InsecureSkipVerify`, `log.redact_client_ips`, branding, `Referrer-Policy`,
+  global `http.Get`, forbidden `reality.DetectPostHandshakeRecordsLens`,
+  ACME/OIDC fail-closed defaults, secret redaction in config dumps, and Vision
+  framing.
+- `hscontrol/servertest/stealth_audit_test.go`, `hscontrol/debug_test.go`,
+  `hscontrol/xray/vision_test.go`, `hscontrol/xray/decoy_test.go`, and
+  `hscontrol/xray/tun_test.go` — live adversarial Reality probes, Vision
+  padding/chaff checks, decoy SOCKS5/HTTP CONNECT proxy & ticket-priming checks,
+  TUN fail-closed DNS/UDP tests, ACME/OIDC/short-ID/secret validation, STUN/DERP
+  gating, WebUI hardening, SSRF blocking, and end-to-end SOCKS5/HTTP CONNECT/DNS
+  tunneling.

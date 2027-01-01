@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pterm/pterm"
@@ -27,16 +30,29 @@ import (
 )
 
 func init() {
+	upCmd.Flags().String("magic", "", "All-in-one disguised Magic String invite (discouraged on multi-user hosts; prefer STEALTHSCALE_MAGIC or --magic-file)")
+	upCmd.Flags().String("magic-file", "", "Read the Magic String invite from a 0600 file or '-' for stdin")
 	upCmd.Flags().String("coordinator", "", "Coordinator URL (e.g. https://ctl.example.com)")
-	upCmd.Flags().String("authkey", "", "Pre-auth key for registration")
-	upCmd.Flags().String("vless-uri", "", "Stealth endpoint URI (vless://<uuid>@<addr>:<port>?security=...)")
+	upCmd.Flags().String("authkey", "", "Pre-auth key for registration (discouraged on multi-user hosts; prefer STEALTHSCALE_AUTHKEY or --authkey-file)")
+	upCmd.Flags().String("authkey-file", "", "Read the pre-auth key from a 0600 file or '-' for stdin")
+	upCmd.Flags().String("vless-uri", "", "Stealth endpoint URI (discouraged on multi-user hosts; prefer STEALTHSCALE_VLESS_URI or --vless-uri-file)")
+	upCmd.Flags().String("vless-uri-file", "", "Read the VLESS endpoint URI from a 0600 file or '-' for stdin")
 	upCmd.Flags().String("node-id", "", "Node ID on the coordinator — fetch the stealth endpoint from its Web UI API (GET /web/api/vless/{id}) instead of copy/pasting --vless-uri")
-	upCmd.Flags().String("api-key", "", "Coordinator API key sent as Bearer for the --node-id endpoint fetch; defaults to STEALTHSCALE_CLI_API_KEY. Required only when the coordinator enforces stealth control (xray.stealth.enforce_control)")
+	upCmd.Flags().String("api-key", "", "Coordinator API key sent as Bearer for the --node-id endpoint fetch (prefer STEALTHSCALE_CLI_API_KEY or --api-key-file)")
+	upCmd.Flags().String("api-key-file", "", "Read the coordinator API key from a 0600 file or '-' for stdin")
 	upCmd.Flags().String("address", "", "Override the address in the VLESS endpoint (e.g. when the coordinator's xray.listen_addr is 0.0.0.0)")
-	upCmd.Flags().String("pbk", "", "Reality public key (hex) for reaching the coordinator's shared TLS front during --node-id discovery (from any node's VLESS URI / `stscale nodes vless`)")
-	upCmd.Flags().String("sid", "", "Reality short id (hex) for reaching the coordinator's shared TLS front during --node-id discovery")
+	upCmd.Flags().String("pbk", "", "Reality public key (hex) for reaching the coordinator's shared TLS front during --node-id discovery (defaults to STEALTHSCALE_PBK)")
+	upCmd.Flags().String("sid", "", "Reality short id (hex) for reaching the coordinator's shared TLS front during --node-id discovery (defaults to STEALTHSCALE_SID)")
 	upCmd.Flags().String("dest", "", "Reality decoy destination for the coordinator's shared TLS front (default www.cloudflare.com:443)")
 	upCmd.Flags().String("fp", "", "uTLS fingerprint for the coordinator's shared TLS front (default chrome)")
+	upCmd.Flags().String("socks-addr", "", "Start a local SOCKS5/HTTP-CONNECT proxy tunneling all TCP traffic over VLESS+Reality+Vision (e.g. 127.0.0.1:1080)")
+	upCmd.Flags().String("dns-addr", "", "With --socks-addr, start a local UDP/TCP DNS forwarder tunneling queries over VLESS+Reality+Vision (e.g. 127.0.0.1:5353)")
+	upCmd.Flags().String("tun", "", "Optional kernel TUN interface name (e.g. stscale0) routing TCP and port-53 DNS over VLESS+Reality+Vision; non-DNS UDP dropped fail-closed")
+	upCmd.Flags().Int("tun-mtu", 1280, "MTU for --tun interface")
+	upCmd.Flags().Bool("allow-remote-proxy", false, "Allow --socks-addr/--dns-addr to bind non-loopback addresses")
+	upCmd.Flags().Bool("allow-plaintext-discovery", false, "Opt-in: allow plain http:// coordinator discovery for non-loopback hosts")
+	upCmd.Flags().Bool("allow-non-reality-discovery", false, "Opt-in: allow --node-id HTTPS discovery without Reality --pbk on non-loopback hosts")
+	upCmd.Flags().Bool("allow-insecure-transport", false, "Opt-in: allow non-Reality VLESS transports (none/tls/xtls) instead of failing closed")
 	// Alias --endpoint for --vless-uri so --vless doesn't sound lame; VLESS is the
 	// default transport anyway (xray.enabled=true, security=reality_xtls), no
 	// --vless boolean needed. Holepunching via DERP/STUN is exempt.
@@ -100,207 +116,390 @@ Examples:
   curl -s http://127.0.0.1:8080/web/api/derp | jq .stealth_satisfied
 `,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		magicFlag, _ := cmd.Flags().GetString("magic")
+		magicFile, _ := cmd.Flags().GetString("magic-file")
+		magicStr, secretErr := readSecretInput(magicFlag, magicFile, "STEALTHSCALE_MAGIC", "--magic")
+		if secretErr != nil {
+			return secretErr
+		}
 		coordinator, _ := cmd.Flags().GetString("coordinator")
-		authKey, _ := cmd.Flags().GetString("authkey")
-		vlessURI, _ := cmd.Flags().GetString("vless-uri")
-		if vlessURI == "" {
-			vlessURI, _ = cmd.Flags().GetString("endpoint")
+		authKeyFlag, _ := cmd.Flags().GetString("authkey")
+		authKeyFile, _ := cmd.Flags().GetString("authkey-file")
+		authKey, secretErr := readSecretInput(authKeyFlag, authKeyFile, "STEALTHSCALE_AUTHKEY", "--authkey")
+		if secretErr != nil {
+			return secretErr
+		}
+		vlessURIFlag, _ := cmd.Flags().GetString("vless-uri")
+		if vlessURIFlag == "" {
+			vlessURIFlag, _ = cmd.Flags().GetString("endpoint")
+		}
+		vlessURIFile, _ := cmd.Flags().GetString("vless-uri-file")
+		vlessURI, secretErr := readSecretInput(vlessURIFlag, vlessURIFile, "STEALTHSCALE_VLESS_URI", "--vless-uri")
+		if secretErr != nil {
+			return secretErr
 		}
 
 		nodeIDStr, _ := cmd.Flags().GetString("node-id")
-		apiKey, _ := cmd.Flags().GetString("api-key")
+		apiKeyFlag, _ := cmd.Flags().GetString("api-key")
+		apiKeyFile, _ := cmd.Flags().GetString("api-key-file")
+		apiKey, secretErr := readSecretInput(apiKeyFlag, apiKeyFile, "STEALTHSCALE_CLI_API_KEY", "--api-key")
+		if secretErr != nil {
+			return secretErr
+		}
 		addressOverride, _ := cmd.Flags().GetString("address")
 		pbk, _ := cmd.Flags().GetString("pbk")
+		if pbk == "" {
+			pbk = os.Getenv("STEALTHSCALE_PBK")
+		}
 		sid, _ := cmd.Flags().GetString("sid")
+		if sid == "" {
+			sid = os.Getenv("STEALTHSCALE_SID")
+		}
 		realityDest, _ := cmd.Flags().GetString("dest")
 		realityFP, _ := cmd.Flags().GetString("fp")
 		hostname, _ := cmd.Flags().GetString("hostname")
 		stateDir, _ := cmd.Flags().GetString("state-dir")
 		insecure, _ := cmd.Flags().GetBool("insecure")
 		timeout, _ := cmd.Flags().GetDuration("timeout")
+		socksAddr, _ := cmd.Flags().GetString("socks-addr")
+		dnsAddr, _ := cmd.Flags().GetString("dns-addr")
+		tunName, _ := cmd.Flags().GetString("tun")
+		tunMTU, _ := cmd.Flags().GetInt("tun-mtu")
+		allowRemoteProxy, _ := cmd.Flags().GetBool("allow-remote-proxy")
+		allowPlaintextDiscovery, _ := cmd.Flags().GetBool("allow-plaintext-discovery")
+		allowNonRealityDiscovery, _ := cmd.Flags().GetBool("allow-non-reality-discovery")
+		allowInsecureTransport, _ := cmd.Flags().GetBool("allow-insecure-transport")
 
-		// Enforce VLESS as transport: all traffic except holepunching must be stealth.
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
+		return runUpFlow(upOptions{
+			magic:                    magicStr,
+			coordinator:              coordinator,
+			authKey:                  authKey,
+			vlessURI:                 vlessURI,
+			nodeIDStr:                nodeIDStr,
+			apiKey:                   apiKey,
+			addressOverride:          addressOverride,
+			pbk:                      pbk,
+			sid:                      sid,
+			realityDest:              realityDest,
+			realityFP:                realityFP,
+			hostname:                 hostname,
+			stateDir:                 stateDir,
+			insecure:                 insecure,
+			timeout:                  timeout,
+			socksAddr:                socksAddr,
+			dnsAddr:                  dnsAddr,
+			tunName:                  tunName,
+			tunMTU:                   tunMTU,
+			allowRemoteProxy:         allowRemoteProxy,
+			allowPlaintextDiscovery:  allowPlaintextDiscovery,
+			allowNonRealityDiscovery: allowNonRealityDiscovery,
+			allowInsecureTransport:   allowInsecureTransport,
+		})
+	},
+}
 
-		// One-command join: fetch the endpoint from the coordinator's
-		// Web UI API instead of copy/pasting a ~250-char URI between
-		// machines. An explicit --vless-uri/--endpoint still wins.
-		if vlessURI == "" && nodeIDStr != "" {
-			if coordinator == "" {
-				return errNodeIDRequiresCoordinator
-			}
+type upOptions struct {
+	magic                    string
+	coordinator              string
+	authKey                  string
+	vlessURI                 string
+	nodeIDStr                string
+	apiKey                   string
+	addressOverride          string
+	pbk                      string
+	sid                      string
+	realityDest              string
+	realityFP                string
+	hostname                 string
+	stateDir                 string
+	insecure                 bool
+	timeout                  time.Duration
+	socksAddr                string
+	dnsAddr                  string
+	tunName                  string
+	tunMTU                   int
+	allowRemoteProxy         bool
+	allowPlaintextDiscovery  bool
+	allowNonRealityDiscovery bool
+	allowInsecureTransport   bool
+}
 
-			nodeID, err := types.ParseNodeID(nodeIDStr)
-			if err != nil {
-				return fmt.Errorf("invalid --node-id %q: %w", nodeIDStr, err)
-			}
+func runUpFlow(opts upOptions) error {
+	coordinator := opts.coordinator
+	authKey := opts.authKey
+	vlessURI := opts.vlessURI
+	nodeIDStr := opts.nodeIDStr
+	apiKey := opts.apiKey
+	addressOverride := opts.addressOverride
+	pbk := opts.pbk
+	sid := opts.sid
+	realityDest := opts.realityDest
+	realityFP := opts.realityFP
+	hostname := opts.hostname
+	stateDir := opts.stateDir
+	insecure := opts.insecure
+	timeout := opts.timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	socksAddr := opts.socksAddr
+	dnsAddr := opts.dnsAddr
+	tunName := opts.tunName
+	tunMTU := opts.tunMTU
+	allowRemoteProxy := opts.allowRemoteProxy
+	allowPlaintextDiscovery := opts.allowPlaintextDiscovery
+	allowNonRealityDiscovery := opts.allowNonRealityDiscovery
+	allowInsecureTransport := opts.allowInsecureTransport
 
-			if apiKey == "" {
-				apiKey = os.Getenv("STEALTHSCALE_CLI_API_KEY")
-			}
-
-			frontCfg, frontErr := coordinatorFrontConfig(coordinator, pbk, sid, realityDest, realityFP)
-			if frontErr != nil {
-				return frontErr
-			}
-
-			pterm.Info.Printf("fetching VLESS endpoint for node %s from %s...\n", nodeIDStr, coordinator)
-
-			vlessURI, err = fetchVLESSURI(ctx, coordinator, nodeID, apiKey, insecure, frontCfg)
-			if err != nil {
-				if frontCfg == nil {
-					return fmt.Errorf("%w\n\nIf the coordinator's control plane is only served on its shared Reality front (https://<host>:443, the default), pass --pbk and --sid (from any node's VLESS URI / `stscale nodes vless <id>`; --dest/--fp if non-default), or use --vless-uri", err)
-				}
-
-				return err
-			}
-
-			pterm.Success.Println("fetched VLESS endpoint from coordinator")
-		}
-		if vlessURI == "" {
-			return fmt.Errorf(
-				"--vless-uri (or --endpoint) is required unless --node-id is given\n\n" +
-					"One-command join (no copy/paste):\n" +
-					"  stscale up --coordinator https://ctl.example.com --authkey <key> --node-id 1\n\n" +
-					"Or get the URI from the coordinator:\n" +
-					"  stscale nodes vless <node-id>   # prints table; use --one-line for raw URI only\n\n" +
-					"One-command shell example:\n" +
-					"  stscale up --coordinator https://ctl.example.com --authkey <key> \\\n" +
-					"    --vless-uri \"$(stscale --config /etc/stealthscale/config.yaml nodes vless 1 --one-line)\"",
-			)
-		}
-		cfg, err := xray.ParseVLESSURI(vlessURI)
+	var cfg *xray.VLESSConfig
+	if opts.magic != "" {
+		inv, err := xray.ParseJoinInput(opts.magic)
 		if err != nil {
-			return fmt.Errorf("invalid --vless-uri: %w", err)
+			return fmt.Errorf("invalid Magic String: %w", err)
 		}
-		// The fetched (or pasted) URI carries the coordinator's
-		// xray.listen_addr, which is often 0.0.0.0 and not dialable
-		// from a client — override before dialing.
-		if addressOverride != "" {
-			cfg.Address = addressOverride
-		}
-		if coordinator != "" {
-			if _, err := parseCoordinatorURL(coordinator); err != nil {
-				return fmt.Errorf("invalid --coordinator URL %q: %w", coordinator, err)
-			}
+		cfg = inv.ToVLESSConfig()
+		if coordinator == "" {
+			coordinator = inv.Coordinator
 		}
 		if authKey == "" {
-			pterm.Warning.Println("no --authkey provided; attempting interactive registration (approve the printed registration URL to join)")
+			authKey = inv.AuthKey
 		}
-		if hostname == "" {
-			if hn, err := os.Hostname(); err == nil {
-				hostname = hn
-				hostname = strings.Split(hostname, ".")[0]
-			} else {
-				hostname = "stealth-node"
+		if vlessURI == "" {
+			vlessURI = cfg.URI()
+		}
+	}
+
+	// Enforce VLESS as transport: all traffic except holepunching must be stealth.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// One-command join: fetch the endpoint from the coordinator's
+	// Web UI API instead of copy/pasting a ~250-char URI between
+	// machines. An explicit --vless-uri/--endpoint still wins.
+	if vlessURI == "" && nodeIDStr != "" {
+		if coordinator == "" {
+			return errNodeIDRequiresCoordinator
+		}
+
+		nodeID, err := types.ParseNodeID(nodeIDStr)
+		if err != nil {
+			return fmt.Errorf("invalid --node-id %q: %w", nodeIDStr, err)
+		}
+
+		if apiKey == "" {
+			apiKey = os.Getenv("STEALTHSCALE_CLI_API_KEY")
+		}
+
+		frontCfg, frontErr := coordinatorFrontConfig(coordinator, pbk, sid, realityDest, realityFP)
+		if frontErr != nil {
+			return frontErr
+		}
+		if !allowPlaintextDiscovery || !allowNonRealityDiscovery {
+			if u, perr := parseCoordinatorURL(coordinator); perr == nil {
+				if !isLoopbackHost(u.Hostname()) {
+					if u.Scheme == "http" && !allowPlaintextDiscovery {
+						return errPlaintextDiscoveryRefused
+					}
+					if frontCfg == nil && !allowNonRealityDiscovery {
+						return errNonRealityDiscoveryRefused
+					}
+				}
 			}
 		}
-		pterm.Info.Printf("registering as hostname %q\n", hostname)
 
-		pterm.Info.Printf("dialling VLESS %s@%s:%d (security=%s, dest=%s, fp=%s)...\n", cfg.ID[:8]+"...", cfg.Address, cfg.Port, cfg.Security, cfg.Dest, cfg.FP)
-		conn, err := xray.DialVLESS(ctx, cfg)
+		pterm.Info.Printf("fetching VLESS endpoint for node %s from %s...\n", nodeIDStr, coordinator)
+
+		vlessURI, err = fetchVLESSURI(ctx, coordinator, nodeID, apiKey, insecure, frontCfg)
 		if err != nil {
-			return fmt.Errorf("VLESS dial failed (stealth transport not satisfied): %w\n\nHints:\n- endpoint must be reachable (firewall: shared tcp/443, or xray.listen_port..max_listen_port when a range is configured)\n- UUID/port derived from xray.secret — ensure coordinator's secret is stable\n- pbk/sid mismatch: verify 'stscale nodes vless <id>' output (PBK/SID/Dest/FP columns) matches the client's URI\n- if the URI contains 0.0.0.0 (coordinator's xray.listen_addr), pass --address <public-IP-or-FQDN> or set xray.listen_addr on the coordinator\n- check 'curl http://<coordinator>/web/api/derp | jq .stealth_satisfied' and 'stscale health'", err)
-		}
-		defer conn.Close()
-		pterm.Success.Printf("VLESS handshake succeeded to %s:%d (security=%s, utls=%s)\n", cfg.Address, cfg.Port, cfg.Security, cfg.FP)
+			if frontCfg == nil {
+				return fmt.Errorf("%w\n\nIf the coordinator's control plane is only served on its shared Reality front (https://<host>:443, the default), pass --pbk and --sid (from any node's VLESS URI / `stscale nodes vless <id>`; --dest/--fp if non-default), or use --vless-uri", err)
+			}
 
-		if coordinator == "" {
-			pterm.Success.Println("stealth verification complete. Provide --coordinator to register.")
-			return nil
-		}
-
-		pterm.Info.Println("stealth transport verified; fetching coordinator noise key and performing noise handshake over VLESS...")
-
-		// Load or generate persistent machine and node keys so the
-		// node identity is stable across runs. Reusing the node key
-		// matters: the coordinator skips pre-auth-key validation when
-		// an existing node re-registers with the same node key
-		// (hscontrol/state HandleNodeFromPreAuthKey), so a restarted
-		// node re-registers even when its one-shot pre-auth key was
-		// already spent by the first run.
-		machineKey, err := loadOrCreateMachineKey(stateDir)
-		if err != nil {
-			return fmt.Errorf("machine key: %w", err)
-		}
-
-		nodeKey, err := loadOrCreateNodeKey(stateDir)
-		if err != nil {
-			return fmt.Errorf("node key: %w", err)
-		}
-
-		// Fetch server's Noise public key via coordinator's /key endpoint.
-		// With a Reality endpoint and an https coordinator, discovery rides the
-		// same shared Reality/TLS front on port 443 instead of a separate
-		// plaintext control port; registration stays inside VLESS+noise.
-		serverPub, err := fetchServerNoiseKey(ctx, coordinator, insecure, cfg)
-		if err != nil {
-			return fmt.Errorf("fetching coordinator noise key from %s/key: %w", coordinator, err)
-		}
-		pterm.Info.Printf("coordinator noise key: %s...\n", serverPub.ShortString())
-
-		// Perform Noise handshake over the VLESS stream (replaces WireGuard).
-		// This is the same handshake stock Tailscale would do over raw TCP,
-		// but now tunneled inside the authenticated VLESS stream.
-		noiseConn, err := controlbase.Client(ctx, conn, machineKey, serverPub, uint16(tailcfg.CurrentCapabilityVersion))
-		if err != nil {
-			return fmt.Errorf("noise handshake over VLESS failed: %w", err)
-		}
-		defer noiseConn.Close()
-		pterm.Success.Println("noise handshake over VLESS succeeded")
-
-		// Now speak the Tailscale machine API over HTTP/2 on top of noise,
-		// exactly as the patched Tailscale client would.
-		tr := &http2.Transport{
-			AllowHTTP: true,
-			DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
-				return noiseConn, nil
-			},
-		}
-		defer tr.CloseIdleConnections()
-
-		// With no --authkey the request carries no Auth: the
-		// coordinator answers with a registration URL
-		// (interactive registration) instead of authorizing
-		// immediately.
-		regReq := tailcfg.RegisterRequest{
-			Version:  tailcfg.CurrentCapabilityVersion,
-			NodeKey:  nodeKey.Public(),
-			Hostinfo: &tailcfg.Hostinfo{Hostname: hostname},
-		}
-
-		if authKey != "" {
-			//nolint:exhaustruct_v5 // only the auth key is set on the registration
-			regReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: authKey}
-		}
-
-		pterm.Info.Println("sending RegisterRequest over VLESS+noise (HTTP/2)...")
-
-		regResp, err := registerOnce(ctx, tr, regReq)
-		if err != nil {
 			return err
 		}
 
-		if regResp.NodeKeyExpired {
-			return errRegisterNodeKeyExpired
+		pterm.Success.Println("fetched VLESS endpoint from coordinator")
+	}
+	if vlessURI == "" {
+		return fmt.Errorf(
+			"a Magic String (--magic / 'stscale join'), --vless-uri, or --node-id is required\n\n" +
+				"Easiest join (guided wizard):\n" +
+				"  stscale join\n\n" +
+				"One-command join (no copy/paste):\n" +
+				"  stscale up --coordinator https://ctl.example.com --authkey <key> --node-id 1\n\n" +
+				"Or get a Magic String on the coordinator:\n" +
+				"  stscale invite <node-id>",
+		)
+	}
+	if cfg == nil {
+		var err error
+		cfg, err = xray.ParseVLESSURI(vlessURI)
+		if err != nil {
+			return fmt.Errorf("invalid --vless-uri: %w", err)
 		}
-
-		if !regResp.MachineAuthorized {
-			// Interactive registration: the operator completes
-			// the join at the printed registration URL, and
-			// the followup polls deliver the approval verdict
-			// back here.
-			regResp, err = completeInteractiveRegistration(ctx, tr, regReq, regResp.AuthURL, interactiveRegistrationTimeout)
-			if err != nil {
-				return err
-			}
+	}
+	if allowInsecureTransport {
+		cfg.AllowInsecureTLS = true
+	} else if cfg.Security != "reality_xtls" && cfg.Security != "reality" && cfg.Security != "" {
+		return fmt.Errorf("%w (got security=%q; pass --allow-insecure-transport only for local testing)", errNonRealityTransportRefused, cfg.Security)
+	}
+	// The fetched (or pasted) URI carries the coordinator's
+	// xray.listen_addr, which is often 0.0.0.0 and not dialable
+	// from a client — override before dialing.
+	if addressOverride != "" {
+		cfg.Address = addressOverride
+	}
+	if coordinator != "" {
+		u, err := parseCoordinatorURL(coordinator)
+		if err != nil {
+			return fmt.Errorf("invalid --coordinator URL %q: %w", coordinator, err)
 		}
-		pterm.Success.Printf("registered as %s (authorized=%v, nodeKey=%s)\n", hostname, regResp.MachineAuthorized, nodeKey.Public().ShortString())
+		if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) && !allowPlaintextDiscovery {
+			return errPlaintextDiscoveryRefused
+		}
+	}
+	if authKey == "" {
+		pterm.Warning.Println("no --authkey provided; attempting interactive registration (approve the printed registration URL to join)")
+	}
+	if hostname == "" {
+		if hn, err := os.Hostname(); err == nil {
+			hostname = hn
+			hostname = strings.Split(hostname, ".")[0]
+		} else {
+			hostname = "stealth-node"
+		}
+	}
+	pterm.Info.Printf("registering as hostname %q\n", hostname)
 
-		pterm.Success.Println("node is ready to serve as coordinator+client (unified). Run 'stscale serve' on this host to also coordinate.")
+	pterm.Info.Printf("dialling VLESS %s@%s:%d (security=%s, dest=%s, fp=%s)...\n", cfg.ID[:8]+"...", cfg.Address, cfg.Port, cfg.Security, cfg.Dest, cfg.FP)
+	conn, err := xray.DialVLESS(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("VLESS dial failed (stealth transport not satisfied): %w\n\nHints:\n- endpoint must be reachable (firewall: shared tcp/443, or xray.listen_port..max_listen_port when a range is configured)\n- UUID/port derived from xray.secret — ensure coordinator's secret is stable\n- pbk/sid mismatch: verify 'stscale nodes vless <id>' output (PBK/SID/Dest/FP columns) matches the client's URI\n- if the URI contains 0.0.0.0 (coordinator's xray.listen_addr), pass --address <public-IP-or-FQDN> or set xray.listen_addr on the coordinator\n- check 'curl http://<coordinator>/web/api/derp | jq .stealth_satisfied' and 'stscale health'", err)
+	}
+	defer conn.Close()
+	pterm.Success.Printf("VLESS handshake succeeded to %s:%d (security=%s, utls=%s)\n", cfg.Address, cfg.Port, cfg.Security, cfg.FP)
+
+	if coordinator == "" {
+		pterm.Success.Println("stealth verification complete. Provide --coordinator to register.")
 		return nil
-	},
+	}
+
+	pterm.Info.Println("stealth transport verified; fetching coordinator noise key and performing noise handshake over VLESS...")
+
+	machineKey, err := loadOrCreateMachineKey(stateDir)
+	if err != nil {
+		return fmt.Errorf("machine key: %w", err)
+	}
+
+	nodeKey, err := loadOrCreateNodeKey(stateDir)
+	if err != nil {
+		return fmt.Errorf("node key: %w", err)
+	}
+
+	serverPub, err := fetchServerNoiseKey(ctx, coordinator, insecure, cfg)
+	if err != nil {
+		return fmt.Errorf("fetching coordinator noise key from %s/key: %w", coordinator, err)
+	}
+	pterm.Info.Printf("coordinator noise key: %s...\n", serverPub.ShortString())
+
+	noiseConn, err := controlbase.Client(ctx, conn, machineKey, serverPub, uint16(tailcfg.CurrentCapabilityVersion))
+	if err != nil {
+		return fmt.Errorf("noise handshake over VLESS failed: %w", err)
+	}
+	defer noiseConn.Close()
+	pterm.Success.Println("noise handshake over VLESS succeeded")
+
+	tr := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
+			return noiseConn, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	regReq := tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  nodeKey.Public(),
+		Hostinfo: &tailcfg.Hostinfo{Hostname: hostname},
+	}
+
+	if authKey != "" {
+		//nolint:exhaustruct_v5 // only the auth key is set on the registration
+		regReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: authKey}
+	}
+
+	pterm.Info.Println("sending RegisterRequest over VLESS+noise (HTTP/2)...")
+
+	regResp, err := registerOnce(ctx, tr, regReq)
+	if err != nil {
+		return err
+	}
+
+	if regResp.NodeKeyExpired {
+		return errRegisterNodeKeyExpired
+	}
+
+	if !regResp.MachineAuthorized {
+		regResp, err = completeInteractiveRegistration(ctx, tr, regReq, regResp.AuthURL, interactiveRegistrationTimeout)
+		if err != nil {
+			return err
+		}
+	}
+	pterm.Success.Printf("registered as %s (authorized=%v, nodeKey=%s)\n", hostname, regResp.MachineAuthorized, nodeKey.Public().ShortString())
+
+	if tunName != "" {
+		bridge, err := xray.OpenTUN(xray.TUNBridgeConfig{
+			VLESS:                  cfg,
+			InterfaceName:          tunName,
+			MTU:                    tunMTU,
+			AllowInsecureTransport: allowInsecureTransport,
+			DialTimeout:            timeout,
+		})
+		if err != nil {
+			return fmt.Errorf("configuring TUN interface: %w", err)
+		}
+		proxyCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if actualName, nerr := bridge.Name(); nerr == nil {
+			pterm.Success.Printf("TUN interface %s active (VLESS+Reality+Vision fail-closed; non-DNS UDP dropped)\n", actualName)
+		}
+		if socksAddr == "" && dnsAddr == "" {
+			return bridge.Run(proxyCtx)
+		}
+		go func() {
+			if rerr := bridge.Run(proxyCtx); rerr != nil {
+				pterm.Error.Printf("TUN bridge exited: %v\n", rerr)
+				stop()
+			}
+		}()
+	}
+
+	if socksAddr != "" {
+		proxy, err := xray.NewLocalProxy(xray.LocalProxyConfig{
+			VLESS:                  cfg,
+			ListenAddr:             socksAddr,
+			DNSListenAddr:          dnsAddr,
+			AllowRemoteBind:        allowRemoteProxy,
+			AllowInsecureTransport: allowInsecureTransport,
+			DialTimeout:            timeout,
+		})
+		if err != nil {
+			return fmt.Errorf("configuring local stealth proxy: %w", err)
+		}
+		proxyCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := proxy.Start(proxyCtx); err != nil {
+			return err
+		}
+		pterm.Success.Printf("routing network activity via VLESS+Reality proxy on %s", proxy.Addr())
+		if da := proxy.DNSAddr(); da != "" {
+			pterm.Success.Printf("routing DNS queries via VLESS+Reality on %s", da)
+		}
+		return proxy.Run(proxyCtx)
+	}
+
+	pterm.Success.Println("node is ready to serve as coordinator+client (unified). Pass --socks-addr 127.0.0.1:1080 or run 'stscale proxy' to route traffic through StealthScale.")
+	return nil
 }
 
 // interactiveRegistrationTimeout bounds how long `stscale up`
@@ -698,14 +897,15 @@ func newCoordinatorHTTPClient(
 
 	if u != nil && u.Scheme == "https" && endpointUsesReality(endpoint) {
 		//nolint:exhaustruct_v5 // partial Transport literal is deliberate
-		tr := &http.Transport{
+		base := &http.Transport{
 			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return xray.DialRealityTLS(ctx, endpoint)
 			},
-			DisableKeepAlives: true,
+			DisableKeepAlives: false,
 		}
+		tr := &uaRoundTripper{rt: base, ua: realityUserAgent(endpoint.FP)}
 
-		return &http.Client{Timeout: 10 * time.Second, Transport: tr}, tr.CloseIdleConnections
+		return &http.Client{Timeout: 10 * time.Second, Transport: tr}, base.CloseIdleConnections
 	}
 
 	//nolint:exhaustruct_v5 // partial literal is deliberate
@@ -741,9 +941,53 @@ var (
 	errNodeIDRequiresCoordinator = errors.New(
 		"--node-id requires --coordinator: the VLESS endpoint is fetched from the coordinator's Web UI API",
 	)
+	errPlaintextDiscoveryRefused = errors.New(
+		"refusing plaintext http:// coordinator discovery for non-loopback host (use https:// with --pbk, or pass --allow-plaintext-discovery for testing)",
+	)
+	errNonRealityDiscoveryRefused = errors.New(
+		"refusing non-Reality --node-id discovery on non-loopback host (pass --pbk/--sid to ride the shared Reality front, or --allow-non-reality-discovery)",
+	)
+	errNonRealityTransportRefused = errors.New(
+		"refusing non-Reality VLESS transport: security=reality_xtls is required",
+	)
 	errFetchVLESSStatus = errors.New("fetching VLESS endpoint")
 	errNoVLESSURI       = errors.New("coordinator returned no VLESS URI")
 )
+
+type uaRoundTripper struct {
+	rt http.RoundTripper
+	ua string
+}
+
+func (u *uaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	if clone.Header.Get("User-Agent") == "" {
+		clone.Header.Set("User-Agent", u.ua)
+	}
+	return u.rt.RoundTrip(clone)
+}
+
+func realityUserAgent(fp string) string {
+	switch strings.ToLower(fp) {
+	case "firefox":
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0"
+	case "safari":
+		return "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+	case "ios", "ios_auto":
+		return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1"
+	default:
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
+}
 
 // Static errors for the machine-API register flow, same
 // pattern: the dynamic parts (status code, response body,

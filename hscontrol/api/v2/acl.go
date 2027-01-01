@@ -50,6 +50,15 @@ type setACLInput struct {
 	RawBody []byte `contentType:"application/json"`
 }
 
+type validateACLOutput struct {
+	Body struct {
+		Message string `json:"message"`
+		Data    []struct {
+			User string `json:"user,omitempty"`
+		} `json:"data,omitempty"`
+	}
+}
+
 func registerACL(api huma.API, b Backend) {
 	aclTags := []string{"Policy", "Tailscale compat"}
 
@@ -137,6 +146,34 @@ func registerACL(api huma.API, b Backend) {
 		}
 
 		return streamPolicy([]byte(updated.Data), aclContentType(in.Accept)), nil
+	})
+
+	// Tailscale's Terraform provider (tailscale_acl) calls POST /acl/validate
+	// before applying policy changes. Mirror the Tailscale APIv2 contract:
+	// always return JSON {"message": ""} on success or {"message": "..."} on
+	// validation failure so clients never choke on a 404 plain-text body.
+	huma.Register(api, requireScope(huma.Operation{
+		OperationID:      "validateACL",
+		Method:           http.MethodPost,
+		Path:             "/api/v2/tailnet/{tailnet}/acl/validate",
+		Summary:          "Validate the policy file",
+		Tags:             aclTags,
+		Security:         security,
+		DefaultStatus:    http.StatusOK,
+		SkipValidateBody: true,
+		Errors: []int{
+			http.StatusUnauthorized, http.StatusForbidden,
+			http.StatusNotFound, http.StatusInternalServerError,
+		},
+	}, scope.PolicyFile), func(ctx context.Context, in *setACLInput) (*validateACLOutput, error) {
+		if err := requireDefaultTailnet(in.Tailnet); err != nil {
+			return nil, err
+		}
+		var out validateACLOutput
+		if err := b.State.ValidatePolicy(in.RawBody); err != nil {
+			out.Body.Message = err.Error()
+		}
+		return &out, nil
 	})
 }
 

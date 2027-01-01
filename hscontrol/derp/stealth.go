@@ -29,19 +29,26 @@ func MarkStealthReady() {
 	}
 }
 
+// MarkStealthUnhealthy flips the runtime readiness flag to false so DERP and
+// STUN fail closed immediately when a health probe fails or the transport stops.
+func MarkStealthUnhealthy() {
+	if globalChecker != nil {
+		globalChecker.MarkUnhealthy()
+	}
+}
+
 // IsStealthSatisfied reports whether the VLESS+Reality stealth transport
 // is satisfied for DERP fallback decisions. When stealth enforcement is
 // enabled (default with reality_xtls), DERP relays are only offered when
-// the stealth transport is active. If stealth is not satisfied, DERP
+// the stealth transport is active and a runtime checker reports ready.
+// If stealth is not satisfied (or no runtime checker is registered), DERP
 // fallback is suppressed (fail-closed) to avoid leaking fingerprintable
 // relay traffic.
 //
 // Rules:
 //   - If a runtime checker is registered, its readiness is authoritative.
 //   - If XRay is disabled or stealth.Enforce is false → satisfied (no gating)
-//   - If security is reality_xtls (or alias "reality") and no runtime checker
-//     is registered → satisfied (config-time optimistic default)
-//   - Otherwise (none/tls/xtls with enforce true) → not satisfied → fail closed
+//   - Otherwise (no runtime checker registered while enforced) → fail closed
 func IsStealthSatisfied(cfg *types.XRayConfig) bool {
 	if globalChecker != nil {
 		return globalChecker.IsSatisfied()
@@ -62,11 +69,11 @@ func IsStealthSatisfied(cfg *types.XRayConfig) bool {
 	if sec == "" {
 		sec = "reality_xtls"
 	}
+	// Check the runtime checker first; if stealth is enforced without a
+	// registered runtime checker, fail closed rather than assuming ready.
 	switch sec {
 	case "reality_xtls":
-		// Reality transport is configured — without a runtime checker we assume
-		// the server will set readiness once listeners are up.
-		return true
+		return false
 	default:
 		// Enforced but not on stealth transport → fail closed, no DERP fallback
 		return false

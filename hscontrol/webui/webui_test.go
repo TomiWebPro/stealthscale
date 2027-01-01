@@ -76,7 +76,11 @@ func testConfig() *types.Config {
 
 func TestWebUI_Embedded(t *testing.T) {
 	cfg := testConfig()
-	st := &mockState{}
+	st := &mockState{
+		nodes: []types.NodeView{
+			(&types.Node{ID: types.NodeID(5), Hostname: "node-five", GivenName: "node-five"}).View(),
+		},
+	}
 	h := Handler(cfg, st)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
@@ -96,8 +100,11 @@ func TestWebUI_Embedded(t *testing.T) {
 func TestWebUI_APIs(t *testing.T) {
 	cfg := testConfig()
 	st := &mockState{
+		nodes: []types.NodeView{
+			(&types.Node{ID: types.NodeID(1), Hostname: "node-one", GivenName: "node-one"}).View(),
+		},
 		users:  []types.User{{Name: "alice", Email: "alice@example.com"}},
-		keys:   []types.PreAuthKey{{ID: 1, Key: "test-key"}},
+		keys:   []types.PreAuthKey{{ID: 1, Key: "hskey-auth-secret-value-12345", Prefix: "hskey-au"}},
 		policy: &types.Policy{Data: `{"acls":[]}`},
 	}
 	// Use DERPMap default
@@ -197,7 +204,11 @@ func TestWebUI_NodesPopulated(t *testing.T) {
 
 func TestWebUI_VLESSSecurityVariants(t *testing.T) {
 	cfg := testConfig()
-	st := &mockState{}
+	st := &mockState{
+		nodes: []types.NodeView{
+			(&types.Node{ID: types.NodeID(5), Hostname: "node-five", GivenName: "node-five"}).View(),
+		},
+	}
 	h := Handler(cfg, st)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
@@ -226,7 +237,11 @@ func TestWebUI_HealthFail(t *testing.T) {
 
 func TestWebUI_SPAFallback(t *testing.T) {
 	cfg := testConfig()
-	st := &mockState{}
+	st := &mockState{
+		nodes: []types.NodeView{
+			(&types.Node{ID: types.NodeID(5), Hostname: "node-five", GivenName: "node-five"}).View(),
+		},
+	}
 	h := Handler(cfg, st)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
@@ -241,7 +256,11 @@ func TestWebUI_SPAFallback(t *testing.T) {
 
 func TestWebUI_Redirects(t *testing.T) {
 	cfg := testConfig()
-	st := &mockState{}
+	st := &mockState{
+		nodes: []types.NodeView{
+			(&types.Node{ID: types.NodeID(5), Hostname: "node-five", GivenName: "node-five"}).View(),
+		},
+	}
 	h := Handler(cfg, st)
 	srv := httptest.NewServer(h)
 	defer srv.Close()

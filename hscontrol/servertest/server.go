@@ -228,6 +228,13 @@ func NewServer(tb testing.TB, opts ...ServerOption) *TestServer {
 		},
 	})
 
+	// Close SQLite last (tb.Cleanup is LIFO, so registering before batcher/GC
+	// guarantees background workers stop before the DB handle closes; required
+	// for clean TempDir removal on Windows).
+	tb.Cleanup(func() {
+		_ = app.GetState().Close()
+	})
+
 	// Start subsystems.
 	app.StartBatcherForTest(tb)
 	app.StartEphemeralGCForTest(tb)

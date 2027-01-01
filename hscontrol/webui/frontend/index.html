@@ -11,12 +11,20 @@
     />
     <script>
       (function () {
+        var valid = { obsidian: 1, aurora: 1, paper: 1, amber: 1, emerald: 1, rose: 1 };
         try {
-          var t = localStorage.getItem("stscale_theme");
-          if (t === "dark" || t === "light") {
-            document.documentElement.setAttribute("data-theme", t);
+          var sp = new URLSearchParams(location.search);
+          if (sp.get("golden") === "1") {
+            document.documentElement.classList.add("is-golden");
           }
-        } catch (e) {}
+          var q = sp.get("theme");
+          var t = q || localStorage.getItem("stscale_theme");
+          if (t === "dark") t = "obsidian";
+          if (t === "light") t = "paper";
+          document.documentElement.setAttribute("data-theme", valid[t] ? t : "obsidian");
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "obsidian");
+        }
       })();
     </script>
     <link rel="stylesheet" href="style.css" />
@@ -72,21 +80,24 @@
                 <span class="key-indicator" id="keyIndicator" hidden></span>
               </button>
 
-              <button
-                type="button"
-                class="btn btn-ghost btn-icon"
-                id="themeToggle"
-                title="Toggle light/dark theme"
-                aria-label="Toggle theme"
-              >
-                <svg class="icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-                </svg>
-                <svg class="icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-                </svg>
-              </button>
+              <div class="theme-menu-wrap">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm icon-text-btn theme-trigger"
+                  id="themeMenuBtn"
+                  title="Choose color theme"
+                  aria-label="Choose theme"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                >
+                  <span class="theme-trigger-swatch" id="themeTriggerSwatch" aria-hidden="true"></span>
+                  <span class="hide-sm" id="themeTriggerLabel">Obsidian</span>
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:13px;height:13px;opacity:0.7">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+                <div class="dropdown-menu theme-dropdown" id="themeMenu" role="menu" hidden></div>
+              </div>
 
               <div class="account-menu-wrap">
                 <button
@@ -134,6 +145,19 @@
           </div>
 
           <nav class="tabs" aria-label="Console sections">
+            <button type="button" class="tab" data-tab="onboarding">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14M13 5l7 7-7 7" />
+              </svg>
+              <span>Get started</span>
+            </button>
+            <button type="button" class="tab" data-tab="decoy">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <path d="m9 12 2 2 4-4" />
+              </svg>
+              <span>Decoy strategy</span>
+            </button>
             <button type="button" class="tab on" data-tab="nodes">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="3" width="20" height="14" rx="2" />
@@ -216,6 +240,192 @@
       </header>
 
       <main class="main">
+        <!-- Get Started (Magic String Onboarding) -->
+        <section id="tab-onboarding" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Get started &amp; invite devices</h1>
+              <p class="page-desc">
+                Share one disguised <strong>Magic String</strong> so anyone can join your network in seconds — no IP addresses, ports, or config files to type.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="onboardRefreshBtn">Refresh devices</button>
+            </div>
+          </div>
+
+          <div class="onboard-steps">
+            <div class="onboard-step-card">
+              <div class="step-badge">1</div>
+              <div>
+                <div class="step-title">Install on their device</div>
+                <div class="step-desc">Run <code>./scripts/install.sh</code> (Linux/macOS) or <code>install.ps1 -Join</code> (Windows).</div>
+              </div>
+            </div>
+            <div class="onboard-step-card">
+              <div class="step-badge">2</div>
+              <div>
+                <div class="step-title">Generate a Magic String</div>
+                <div class="step-desc">Pick a device below. The last 4 characters encode &amp; check the main body.</div>
+              </div>
+            </div>
+            <div class="onboard-step-card">
+              <div class="step-badge">3</div>
+              <div>
+                <div class="step-title">Paste &amp; connect</div>
+                <div class="step-desc">They run <code>stscale join</code>, paste the string, and pick proxy or TUN mode.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Create a Magic String invite</h2>
+                <p class="card-desc">Everything needed to connect is bundled into one disguised string (never shown as <code>ip:port:password</code>).</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="onboardWildcardNote" class="inline-banner is-warn" style="margin-top:0;margin-bottom:14px" hidden>
+                Your server is listening on a wildcard address (<code>0.0.0.0</code>). Enter your public IP or domain name below so other devices can reach you.
+              </div>
+              <div class="form-grid-3">
+                <label class="field">
+                  <span class="field-label">Device slot</span>
+                  <select id="magicNodeSelect" class="input">
+                    <option value="">Select a machine…</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">Server public IP or domain</span>
+                  <input id="magicAddress" class="input mono" placeholder="e.g. vpn.example.com or 203.0.113.10" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Friendly network name (optional)</span>
+                  <input id="magicLabel" class="input" placeholder="e.g. Home Network" />
+                </label>
+              </div>
+              <div class="onboard-options">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="magicCreateAuthKey" checked />
+                  Include a one-step sign-in key (expires in 24h — no approval link needed)
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="magicReusable" />
+                  Allow reusing this key for multiple devices
+                </label>
+              </div>
+              <div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <button type="button" class="btn btn-primary" id="generateMagicBtn">Generate Magic String</button>
+                <button type="button" class="btn" id="onboardToDecoyBtn">Check decoy strategy</button>
+              </div>
+              <div id="magicWarnings" class="warning-list" hidden></div>
+              <div id="magicOutput" class="magic-result" hidden>
+                <div class="magic-result-head">
+                  <span class="magic-result-label">Copy &amp; send this Magic String</span>
+                  <span class="pill pill-blue mono" id="magicTagPill" title="Deterministic last-4 encoding &amp; checksum">Tag: —</span>
+                </div>
+                <div class="magic-code-box">
+                  <div class="magic-code mono" id="magicCodeDisplay"></div>
+                  <button type="button" class="btn btn-primary btn-sm" id="copyMagicBtn">Copy Magic String</button>
+                </div>
+                <p class="field-hint" style="margin:8px 0 12px">
+                  The highlighted <strong>last 4 characters</strong> deterministically encode and verify the main body — catching typos or cut-offs while disguising the server details. Treat it like a private password.
+                </p>
+                <div id="magicPreviewGrid" class="vless-kv-grid"></div>
+                <div class="uri-box" style="margin-top:10px">
+                  <span class="dim" style="font-size:12px;font-weight:600">Friend runs:</span>
+                  <span class="uri-text" id="magicJoinCmd">stscale join</span>
+                  <button type="button" class="btn btn-sm" id="copyJoinCmdBtn">Copy command</button>
+                </div>
+                <details class="advanced-details">
+                  <summary>Advanced: show raw <code>vless://</code> link</summary>
+                  <div class="uri-box" style="margin-top:8px">
+                    <span class="uri-text" id="magicRawURI"></span>
+                    <button type="button" class="btn btn-sm" id="copyMagicURIBtn">Copy URI</button>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Check a Magic String</h2>
+                <p class="card-desc">Paste an invite code to verify the last 4 characters match and preview where it connects — without showing the full secret.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="inline-form">
+                <input id="magicDecodeInput" class="input mono" placeholder="Paste a Magic String (or legacy vless:// link)…" style="flex:1;min-width:240px" autocomplete="off" />
+                <button type="button" class="btn" id="decodeMagicBtn">Verify &amp; preview</button>
+              </div>
+              <div id="magicDecodeBanner" class="inline-banner" hidden></div>
+              <div id="magicDecodeResult" class="vless-kv-grid" style="margin-top:12px" hidden></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Decoy Strategy -->
+        <section id="tab-decoy" class="view">
+          <div class="page-header">
+            <div>
+              <h1>Decoy strategy</h1>
+              <p class="page-desc">
+                StealthScale makes your server look like a real everyday website to anyone snooping on the network. Choose which site it pretends to be below.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn" id="probeDecoyBtn">Test current decoy</button>
+              <button type="button" class="btn" id="refreshDecoyBtn">Refresh</button>
+            </div>
+          </div>
+
+          <div id="decoyStatusRow" class="pill-row status-banner-row"></div>
+          <div id="decoyBanner" class="inline-banner" style="margin-top:0;margin-bottom:14px" hidden></div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>How your disguise works</h2>
+                <p class="card-desc">Plain-English view of how strangers and invited devices are treated differently on the same port.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="diagram-wrap" id="decoyDiagram"></div>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Choose a decoy website</h2>
+                <p class="card-desc">Swapping takes effect immediately without restarting. Existing Magic Strings must be re-shared after any change.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="decoyPresetGrid" class="decoy-grid"></div>
+              <details class="advanced-details" style="margin-top:16px">
+                <summary>Use a custom decoy website</summary>
+                <div class="form-grid-3" style="margin-top:12px">
+                  <label class="field">
+                    <span class="field-label">Destination (host:port)</span>
+                    <input id="customDecoyDest" class="input mono" placeholder="e.g. www.example.com:443" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Matching SNI names (comma-separated)</span>
+                    <input id="customDecoySNIs" class="input mono" placeholder="auto-derived from destination" />
+                  </label>
+                  <div class="field" style="justify-content:flex-end">
+                    <button type="button" class="btn btn-primary" id="applyCustomDecoyBtn">Preview warnings &amp; switch</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+        </section>
+
         <!-- Machines (Nodes) -->
         <section id="tab-nodes" class="view on">
           <div class="page-header">
@@ -226,6 +436,7 @@
               </p>
             </div>
             <div class="header-actions">
+              <button type="button" class="btn btn-primary" id="machinesInviteBtn">Create Magic String</button>
               <button type="button" class="btn" id="refreshNodesBtn">
                 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
@@ -488,7 +699,7 @@
             <div>
               <h1>DERP relays</h1>
               <p class="page-desc">
-                Monitor relay regions and stealth gating. Apply a custom JSON map at runtime without restarting.
+                Visual map of your encrypted backup relays and the stealth safety gate that hides them until your disguise check passes.
               </p>
             </div>
             <div class="header-actions">
@@ -496,22 +707,36 @@
             </div>
           </div>
 
+          <div id="derpExplainer" class="derp-explainer"></div>
           <div id="derpStatus" class="pill-row status-banner-row"></div>
-
-          <div id="derpRegionsGrid" class="region-grid"></div>
 
           <div class="card section-card">
             <div class="card-head">
               <div>
-                <h2>Edit runtime DERP map</h2>
-                <p class="card-desc">Replaces the full relay map at runtime without editing <code>derp.yaml</code>. Takes precedence over periodic auto-updates until restart.</p>
-              </div>
-              <div class="card-head-actions">
-                <button type="button" class="btn btn-sm" id="formatDerpBtn">Format JSON</button>
-                <button type="button" class="btn btn-primary btn-sm" id="applyDerpBtn">Apply map</button>
+                <h2>Relay topology map</h2>
+                <p class="card-desc">Click any relay region below to highlight it and inspect its connection details.</p>
               </div>
             </div>
             <div class="card-body">
+              <div id="derpTopology" class="diagram-wrap"></div>
+            </div>
+          </div>
+
+          <div id="derpRegionsGrid" class="region-grid" style="margin-top:16px"></div>
+
+          <details class="card section-card collapsible">
+            <summary class="card-head summary-head">
+              <div>
+                <h2>Advanced: Edit runtime DERP map (JSON)</h2>
+                <p class="card-desc">Replaces the full relay map at runtime without editing <code>derp.yaml</code>.</p>
+              </div>
+              <span class="pill pill-neutral">Advanced</span>
+            </summary>
+            <div class="card-body">
+              <div class="card-head-actions" style="margin-bottom:10px">
+                <button type="button" class="btn btn-sm" id="formatDerpBtn">Format JSON</button>
+                <button type="button" class="btn btn-primary btn-sm" id="applyDerpBtn">Apply map</button>
+              </div>
               <textarea
                 id="derpInput"
                 class="code-editor"
@@ -521,7 +746,7 @@
               <div id="derpBanner" class="inline-banner" hidden></div>
               <pre id="derpResult" class="pre" hidden></pre>
             </div>
-          </div>
+          </details>
 
           <details class="card section-card collapsible">
             <summary class="card-head summary-head">

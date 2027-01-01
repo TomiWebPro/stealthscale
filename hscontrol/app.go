@@ -459,19 +459,20 @@ func isControlPlanePath(p string) bool {
 // securityHeaders sets baseline response headers on HTML/UI responses:
 // deny framing (clickjacking), forbid MIME-type sniffing, drop the Referer
 // header on outbound navigation. Cheap defense-in-depth for human-facing
-// surfaces. It is intentionally skipped on the machine control-protocol paths
-// so those do not advertise a browser-oriented header set (a fingerprint).
+// surfaces. Referrer-Policy is always applied to prevent leaking server
+// origins/paths on outbound links; framing headers are skipped on machine
+// control-protocol paths so those do not advertise a browser header set.
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Referrer-Policy", "no-referrer")
 		if isControlPlanePath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		h := w.Header()
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -518,7 +519,7 @@ func (h *StealthScale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 		r.Use(h.realIPMiddleware)
 	}
 
-	r.Use(middleware.RequestLogger(&zerologRequestLogger{}))
+	r.Use(middleware.RequestLogger(&zerologRequestLogger{redactClientIP: h.cfg.Log.RedactClientIPs}))
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeaders)
 
@@ -541,7 +542,6 @@ func (h *StealthScale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 
 	r.Get("/robots.txt", h.RobotsHandler)
 	r.Get("/health", h.HealthHandler)
-	r.Get("/version", h.VersionHandler)
 	r.Get("/key", h.KeyHandler)
 	r.Get("/register/{auth_id}", h.authProvider.RegisterHandler)
 	r.Get("/auth/{auth_id}", h.authProvider.AuthHandler)
@@ -551,11 +551,16 @@ func (h *StealthScale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 		r.Post("/register/confirm/{auth_id}", provider.RegisterConfirmHandler)
 	}
 
-	r.Get("/apple", h.AppleConfigMessage)
-	r.Get("/apple/{platform}", h.ApplePlatformConfig)
-	r.Get("/windows", h.WindowsConfigMessage)
-
-	r.Post("/verify", h.VerifyHandler)
+	// Hide fork-identifying metadata, OpenAPI specs, docs UI, stock Tailscale
+	// setup pages, and the /verify node-key oracle when stealth control
+	// enforcement is enabled.
+	if !stealthControlOnly {
+		r.Get("/version", h.VersionHandler)
+		r.Get("/apple", h.AppleConfigMessage)
+		r.Get("/apple/{platform}", h.ApplePlatformConfig)
+		r.Get("/windows", h.WindowsConfigMessage)
+		r.Post("/verify", h.VerifyHandler)
+	}
 
 	if h.cfg.DERP.ServerEnabled {
 		// When stealth enforcement is on, the relay is only reachable while the
@@ -565,9 +570,9 @@ func (h *StealthScale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 		var derpHandler http.Handler = http.HandlerFunc(h.DERPServer.DERPHandler)
 		var derpProbe http.Handler = http.HandlerFunc(derpServer.DERPProbeHandler)
 		var derpLatency http.Handler = http.HandlerFunc(derpServer.DERPProbeHandler)
-		var derpBootstrap http.Handler = http.HandlerFunc(
-			derpServer.DERPBootstrapDNSHandler(h.state.DERPMap()),
-		)
+		var derpBootstrap http.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			derpServer.DERPBootstrapDNSHandler(h.state.DERPMap())(w, req)
+		})
 		if h.cfg.XRay.Stealth.Enforce {
 			gate := h.gateDERPOnStealth
 			derpHandler = gate(derpHandler)
@@ -581,13 +586,26 @@ func (h *StealthScale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 		r.Handle("/bootstrap-dns", derpBootstrap)
 	}
 
-	// Auth is enforced inside each Huma mux per-operation, so the whole API
-	// mounts as one handler per version: operations need an API key while the
-	// OpenAPI document and docs UI stay public. v1 is the stealthscale-native admin
-	// API; v2 is StealthScale's v2 API, which ports some endpoints from Tailscale.
+	// Auth is enforced inside each Huma mux per-operation. When stealth
+	// control enforcement is enabled, strip the public OpenAPI/docs routes so
+	// they do not fingerprint the server as StealthScale.
+	hideDocs := func(next http.Handler, docsPrefixes ...string) http.Handler {
+		if !stealthControlOnly {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			for _, p := range docsPrefixes {
+				if req.URL.Path == p || strings.HasPrefix(req.URL.Path, p+".") || strings.HasPrefix(req.URL.Path, p+"/") {
+					http.NotFound(w, req)
+					return
+				}
+			}
+			next.ServeHTTP(w, req)
+		})
+	}
 	r.Route("/api", func(r chi.Router) {
-		r.Handle("/v1/*", serveHumaMux(apiV1Mux))
-		r.Handle("/v2/*", serveHumaMux(apiV2Mux))
+		r.Handle("/v1/*", hideDocs(serveHumaMux(apiV1Mux), "/api/v1/openapi", "/api/v1/docs"))
+		r.Handle("/v2/*", hideDocs(serveHumaMux(apiV2Mux), "/api/v2/openapi", "/api/v2/docs"))
 	})
 	// Ping response endpoint: receives HEAD from clients responding
 	// to a [tailcfg.PingRequest]. The unguessable ping ID serves as authentication.
@@ -601,7 +619,7 @@ func (h *StealthScale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 	// WebUI write forwards the change its state call returned, so connected
 	// clients receive it on their live long-poll like the identical API
 	// v1/v2/gRPC operations.
-	webui.Register(r, h.cfg, h.state, h.Change)
+	webui.RegisterWithDecoy(r, h.cfg, h.state, h, h.Change)
 
 	return r
 }
@@ -635,7 +653,11 @@ func (h *StealthScale) Serve() error {
 		cfgCopy.XRay.Secret = "<redacted>"
 		cfgCopy.XRay.Reality.PrivateKey = "<redacted>"
 		cfgCopy.XRay.Reality.PublicKey = "<redacted>"
+		cfgCopy.XRay.Reality.ShortID = "<redacted>"
+		cfgCopy.XRay.Reality.ShortIDs = nil
+		cfgCopy.XRay.Reality.DecoyProxy = xray.RedactProxyURL(cfgCopy.XRay.Reality.DecoyProxy)
 		cfgCopy.OIDC.ClientSecret = "<redacted>"
+		cfgCopy.OIDC.ProxyURL = xray.RedactProxyURL(cfgCopy.OIDC.ProxyURL)
 		cfgCopy.Database.Postgres.Pass = "<redacted>"
 		cfgCopy.CLI.APIKey = "<redacted>"
 		// Also redact raw viper values that may contain secrets
@@ -654,13 +676,32 @@ func (h *StealthScale) Serve() error {
 	h.mapBatcher.Start()
 	defer h.mapBatcher.Close()
 
+	// Register the runtime stealth checker BEFORE starting STUN or DERP so
+	// both stay fail-closed until the stealth transport reports ready.
+	var stealthChecker *stealth.Checker
+	if h.cfg.XRay.Enabled && h.cfg.XRay.Stealth.Enforce {
+		stealthChecker = stealth.New(&h.cfg.XRay)
+		derp.SetStealthChecker(stealthChecker)
+		defer derp.SetStealthChecker(nil)
+	}
+	SetStealthReady(false)
+
+	// Start all scheduled tasks, e.g. expiring nodes, derp updates and
+	// records updates
+	scheduleCtx, scheduleCancel := context.WithCancel(context.Background())
+	defer scheduleCancel()
+
 	if h.cfg.DERP.ServerEnabled {
-		// When embedded DERP is enabled we always need a STUN server
+		// When embedded DERP is enabled we always need a STUN server.
+		// Gate every STUN response on stealth readiness (fail-closed) and
+		// stop the listener on shutdown.
 		if h.cfg.DERP.STUNAddr == "" {
 			return errSTUNAddressNotSet
 		}
 
-		go h.DERPServer.ServeSTUN()
+		go h.DERPServer.ServeSTUN(scheduleCtx, func() bool {
+			return derp.ShouldIncludeDERP(h.cfg)
+		})
 	}
 
 	// Runtime DERP map updates (Web UI) must reach
@@ -707,11 +748,6 @@ func (h *StealthScale) Serve() error {
 		defer h.extraRecordMan.Close()
 	}
 
-	// Start all scheduled tasks, e.g. expiring nodes, derp updates and
-	// records updates
-	scheduleCtx, scheduleCancel := context.WithCancel(context.Background())
-	defer scheduleCancel()
-
 	go h.scheduledTasks(scheduleCtx)
 
 	// Prepare group for running listeners
@@ -722,21 +758,18 @@ func (h *StealthScale) Serve() error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Register the runtime stealth checker so DERP fallback is gated on the
-	// stealth transport actually serving (fail-closed). Only enforce when
-	// stealth enforcement is enabled.
-	if h.cfg.XRay.Enabled && h.cfg.XRay.Stealth.Enforce {
-		derp.SetStealthChecker(stealth.New(&h.cfg.XRay))
-		defer derp.SetStealthChecker(nil)
-	}
-	SetStealthReady(false)
-
 	if err := h.StartXRayServer(ctx); err != nil {
 		return fmt.Errorf("starting xray server: %w", err)
 	}
-	// The stealth transport is now serving; lift the fail-closed DERP gate.
+	// The stealth transport is now serving; lift the fail-closed DERP/STUN gate.
 	derp.MarkStealthReady()
 	SetStealthReady(true)
+
+	// Periodically verify the Reality decoy destination when configured so
+	// DERP/STUN flip back to fail-closed if the transport degrades.
+	if stealthChecker != nil && h.xrayServer != nil && h.cfg.XRay.Stealth.ProbeInterval > 0 {
+		go h.runStealthProbeLoop(scheduleCtx, stealthChecker)
+	}
 
 	defer func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), types.HTTPTimeout)
@@ -1252,18 +1285,62 @@ func (l *acmeLogger) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+// runStealthProbeLoop periodically probes the Reality decoy destination and
+// flips DERP/STUN readiness fail-closed on failure (recovering once reachable
+// again).
+func (h *StealthScale) runStealthProbeLoop(ctx context.Context, checker *stealth.Checker) {
+	interval := h.cfg.XRay.Stealth.ProbeInterval
+	timeout := h.cfg.XRay.Stealth.ProbeTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			probeCtx, cancel := context.WithTimeout(ctx, timeout)
+			err := h.xrayServer.ProbeRealityDest(probeCtx)
+			cancel()
+			if err != nil {
+				if checker.IsSatisfied() {
+					log.Warn().Err(err).Msg("stealth probe failed — closing DERP/STUN gate (fail-closed)")
+				}
+				checker.MarkUnhealthy()
+				SetStealthReady(false)
+			} else {
+				if !checker.IsSatisfied() {
+					log.Info().Msg("stealth probe recovered — reopening DERP/STUN gate")
+				}
+				checker.MarkHealthy()
+				SetStealthReady(true)
+			}
+		}
+	}
+}
+
 // [zerologRequestLogger] implements chi's [middleware.LogFormatter]
-// to route HTTP request logs through zerolog.
-type zerologRequestLogger struct{}
+// to route HTTP request logs through zerolog. When redactClientIP is true,
+// client IP addresses are omitted from request logs.
+type zerologRequestLogger struct {
+	redactClientIP bool
+}
 
 func (z *zerologRequestLogger) NewLogEntry(
 	r *http.Request,
 ) middleware.LogEntry {
+	remote := r.RemoteAddr
+	if z.redactClientIP {
+		remote = "<redacted>"
+	}
 	return &zerologLogEntry{
 		method: r.Method,
 		path:   r.URL.Path,
 		proto:  r.Proto,
-		remote: r.RemoteAddr,
+		remote: remote,
 	}
 }
 
