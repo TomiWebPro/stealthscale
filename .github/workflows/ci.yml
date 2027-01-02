@@ -261,7 +261,9 @@ jobs:
         run: go test -run TestAbsolutePathFromConfigPath ./hscontrol/util -count=1 -v
 
   path-tests-macos:
-    runs-on: macos-latest
+    # Pin the Intel macOS pool: arm64 macos-latest runners have been
+    # queue-cancelled after ~15m due to GitHub capacity constraints.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
