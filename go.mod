@@ -46,6 +46,7 @@ require (
 	github.com/tailscale/hujson v0.0.0-20260302212456-ecc657c15afd
 	github.com/tailscale/squibble v0.0.0-20260411062017-141f5d618bc4
 	github.com/tailscale/tailsql v0.0.0-20260522170732-77aec5aabc76
+	github.com/tailscale/wireguard-go v0.0.0-20260527010701-b48af7099cad
 	github.com/tcnksm/go-latest v0.0.0-20170313132115-e3007ae9052e
 	github.com/toqueteos/webbrowser v1.2.0
 	github.com/xtls/reality v0.0.0-20260322125925-9234c772ba8f
@@ -95,7 +96,7 @@ require (
 // To find the correct version, check tailscale.com's
 // go.mod file for the gvisor.dev/gvisor version:
 // https://github.com/tailscale/tailscale/blob/main/go.mod
-require gvisor.dev/gvisor v0.0.0-20260224225140-573d5e7127a8 // indirect
+require gvisor.dev/gvisor v0.0.0-20260224225140-573d5e7127a8
 
 require (
 	atomicgo.dev/cursor v0.2.0 // indirect
@@ -226,7 +227,6 @@ require (
 	github.com/tailscale/peercred v0.0.0-20250107143737-35a0c7bd7edc // indirect
 	github.com/tailscale/setec v0.0.0-20260310221408-dcd97e42f251 // indirect
 	github.com/tailscale/web-client-prebuilt v0.0.0-20251127225136-f19339b67368 // indirect
-	github.com/tailscale/wireguard-go v0.0.0-20260527010701-b48af7099cad // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/xeipuuv/gojsonpointer v0.0.0-20190905194746-02993c407bfb // indirect
 	github.com/xeipuuv/gojsonreference v0.0.0-20180127040603-bd5ef7bd5415 // indirect
