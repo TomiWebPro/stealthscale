@@ -359,7 +359,7 @@ func runUpFlow(opts upOptions) error {
 		}
 	}
 	if authKey == "" {
-		pterm.Warning.Println("no --authkey provided; attempting interactive registration (approve the printed registration URL to join)")
+		pterm.Info.Println("No invite key embedded — after connecting, we'll show an approval link for the network owner.")
 	}
 	if hostname == "" {
 		if hn, err := os.Hostname(); err == nil {
@@ -369,22 +369,20 @@ func runUpFlow(opts upOptions) error {
 			hostname = "stealth-node"
 		}
 	}
-	pterm.Info.Printf("registering as hostname %q\n", hostname)
-
-	pterm.Info.Printf("dialling VLESS %s@%s:%d (security=%s, dest=%s, fp=%s)...\n", cfg.ID[:8]+"...", cfg.Address, cfg.Port, cfg.Security, cfg.Dest, cfg.FP)
+	renderFriendlyStep(1, 4, fmt.Sprintf("Opening disguised connection to %s (port %d, looks like %s)...", xray.MaskedAddress(cfg.Address), cfg.Port, xray.DecoyDisplayName(cfg.Dest)))
 	conn, err := xray.DialVLESS(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("VLESS dial failed (stealth transport not satisfied): %w\n\nHints:\n- endpoint must be reachable (firewall: shared tcp/443, or xray.listen_port..max_listen_port when a range is configured)\n- UUID/port derived from xray.secret — ensure coordinator's secret is stable\n- pbk/sid mismatch: verify 'stscale nodes vless <id>' output (PBK/SID/Dest/FP columns) matches the client's URI\n- if the URI contains 0.0.0.0 (coordinator's xray.listen_addr), pass --address <public-IP-or-FQDN> or set xray.listen_addr on the coordinator\n- check 'curl http://<coordinator>/web/api/derp | jq .stealth_satisfied' and 'stscale health'", err)
 	}
 	defer conn.Close()
-	pterm.Success.Printf("VLESS handshake succeeded to %s:%d (security=%s, utls=%s)\n", cfg.Address, cfg.Port, cfg.Security, cfg.FP)
+	pterm.Success.Printf("Disguised connection ready (%s:%d)\n", xray.MaskedAddress(cfg.Address), cfg.Port)
 
 	if coordinator == "" {
-		pterm.Success.Println("stealth verification complete. Provide --coordinator to register.")
+		pterm.Success.Println("Connection test passed! Provide --coordinator (or use a Magic String from 'stscale invite') to join the full network.")
 		return nil
 	}
 
-	pterm.Info.Println("stealth transport verified; fetching coordinator noise key and performing noise handshake over VLESS...")
+	renderFriendlyStep(2, 4, "Confirming the server's private identity...")
 
 	machineKey, err := loadOrCreateMachineKey(stateDir)
 	if err != nil {
@@ -400,14 +398,13 @@ func runUpFlow(opts upOptions) error {
 	if err != nil {
 		return fmt.Errorf("fetching coordinator noise key from %s/key: %w", coordinator, err)
 	}
-	pterm.Info.Printf("coordinator noise key: %s...\n", serverPub.ShortString())
 
 	noiseConn, err := controlbase.Client(ctx, conn, machineKey, serverPub, uint16(tailcfg.CurrentCapabilityVersion))
 	if err != nil {
 		return fmt.Errorf("noise handshake over VLESS failed: %w", err)
 	}
 	defer noiseConn.Close()
-	pterm.Success.Println("noise handshake over VLESS succeeded")
+	pterm.Success.Printf("Server identity verified (key %s...)\n", serverPub.ShortString())
 
 	tr := &http2.Transport{
 		AllowHTTP: true,
@@ -428,7 +425,7 @@ func runUpFlow(opts upOptions) error {
 		regReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: authKey}
 	}
 
-	pterm.Info.Println("sending RegisterRequest over VLESS+noise (HTTP/2)...")
+	renderFriendlyStep(3, 4, fmt.Sprintf("Registering this device as %q...", hostname))
 
 	regResp, err := registerOnce(ctx, tr, regReq)
 	if err != nil {
@@ -445,7 +442,9 @@ func runUpFlow(opts upOptions) error {
 			return err
 		}
 	}
-	pterm.Success.Printf("registered as %s (authorized=%v, nodeKey=%s)\n", hostname, regResp.MachineAuthorized, nodeKey.Public().ShortString())
+	pterm.Success.Printf("Device %q registered and approved!\n", hostname)
+
+	renderFriendlyStep(4, 4, "Starting your connection...")
 
 	if tunName != "" {
 		bridge, err := xray.OpenTUN(xray.TUNBridgeConfig{
@@ -460,12 +459,15 @@ func runUpFlow(opts upOptions) error {
 		}
 		proxyCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if actualName, nerr := bridge.Name(); nerr == nil {
-			pterm.Success.Printf("TUN interface %s active (VLESS+Reality+Vision fail-closed; non-DNS UDP dropped)\n", actualName)
+		actualName := tunName
+		if n, nerr := bridge.Name(); nerr == nil {
+			actualName = n
 		}
 		if socksAddr == "" && dnsAddr == "" {
+			friendlyConnectionGuide("tun", "", "", actualName)
 			return bridge.Run(proxyCtx)
 		}
+		pterm.Success.Printf("Whole-device tunnel %s is active.\n", actualName)
 		go func() {
 			if rerr := bridge.Run(proxyCtx); rerr != nil {
 				pterm.Error.Printf("TUN bridge exited: %v\n", rerr)
@@ -491,14 +493,11 @@ func runUpFlow(opts upOptions) error {
 		if err := proxy.Start(proxyCtx); err != nil {
 			return err
 		}
-		pterm.Success.Printf("routing network activity via VLESS+Reality proxy on %s", proxy.Addr())
-		if da := proxy.DNSAddr(); da != "" {
-			pterm.Success.Printf("routing DNS queries via VLESS+Reality on %s", da)
-		}
+		friendlyConnectionGuide("proxy", proxy.Addr(), proxy.DNSAddr(), "")
 		return proxy.Run(proxyCtx)
 	}
 
-	pterm.Success.Println("node is ready to serve as coordinator+client (unified). Pass --socks-addr 127.0.0.1:1080 or run 'stscale proxy' to route traffic through StealthScale.")
+	friendlyConnectionGuide("join", "", "", "")
 	return nil
 }
 
@@ -585,8 +584,15 @@ func completeInteractiveRegistration(
 		return nil, errRegisterNotAuthorized
 	}
 
-	pterm.Warning.Println(pendingRegistrationMessage(authURL))
-	pterm.Info.Printf("waiting for the operator to approve the registration (up to %s)...\n", timeout)
+	pterm.Println()
+	pterm.DefaultBox.
+		WithTitle("Approval needed").
+		WithBoxStyle(pterm.NewStyle(pterm.FgLightYellow)).
+		Println(
+			"Open this link (or send it to the network owner) to approve this device:\n\n" +
+				authURL + "\n\n" +
+				"Leave this window open — it continues automatically once approved (up to " + timeout.String() + ").",
+		)
 
 	// The dial-timeout context is far too short for an
 	// operator to approve the join in a browser; poll under

@@ -99,12 +99,15 @@ No connection ever falls back to direct TCP or local DNS.`,
 			if err != nil {
 				return err
 			}
-			if actualName, nerr := bridge.Name(); nerr == nil {
-				pterm.Success.Printf("TUN interface %s active (VLESS+Reality+Vision fail-closed; non-DNS UDP dropped)\n", actualName)
+			actualName := tunName
+			if n, nerr := bridge.Name(); nerr == nil {
+				actualName = n
 			}
 			if listenAddr == "" && dnsListen == "" {
+				friendlyConnectionGuide("tun", "", "", actualName)
 				return bridge.Run(ctx)
 			}
+			pterm.Success.Printf("Whole-device tunnel %s is active.\n", actualName)
 			go func() {
 				if rerr := bridge.Run(ctx); rerr != nil {
 					pterm.Error.Printf("TUN bridge exited: %v\n", rerr)
@@ -128,10 +131,7 @@ No connection ever falls back to direct TCP or local DNS.`,
 		if err := proxy.Start(ctx); err != nil {
 			return err
 		}
-		pterm.Success.Printf("SOCKS5/HTTP-CONNECT proxy listening on %s (VLESS+Reality+Vision fail-closed)\n", proxy.Addr())
-		if da := proxy.DNSAddr(); da != "" {
-			pterm.Success.Printf("DNS forwarder listening on %s (remote DNS over VLESS+Reality+Vision)\n", da)
-		}
+		friendlyConnectionGuide("proxy", proxy.Addr(), proxy.DNSAddr(), "")
 		return proxy.Run(ctx)
 	},
 }

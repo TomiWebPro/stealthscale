@@ -134,14 +134,23 @@ func filterPreReleasesIfStable(versionFunc func() string) func(string) bool {
 
 var rootCmd = &cobra.Command{
 	Use:   "stealthscale",
-	Short: "stealthscale - a Tailscale control server",
+	Short: "stealthscale - private, disguised peer-to-peer network",
 	Long: `
-stealthscale is an open source implementation of the Tailscale control server
-that replaces WireGuard with the VLESS+XRay+uTLS transport.
+stealthscale is a self-hosted private mesh network that replaces WireGuard
+with the VLESS+XRay+uTLS transport so traffic blends in with ordinary TLS.
+
+Run 'stscale' with no arguments in a terminal to open the friendly dashboard.
 
 https://github.com/tomiwebpro/stealthscale`,
 	SilenceErrors: true,
 	SilenceUsage:  true,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		if isInteractiveTTY() && !hasMachineOutputFlag() {
+			return runHomeTUI(cmd)
+		}
+
+		return cmd.Help()
+	},
 }
 
 func Execute() {

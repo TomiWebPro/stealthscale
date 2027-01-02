@@ -40,6 +40,21 @@ func init() {
 	rootCmd.AddCommand(inviteCmd)
 }
 
+type joinOptions struct {
+	raw          string
+	mode         string
+	socksAddr    string
+	dnsAddr      string
+	tunName      string
+	tunMTU       int
+	addrOverride string
+	hostname     string
+	stateDir     string
+	timeout      time.Duration
+	skipPrompts  bool
+	insecure     bool
+}
+
 var joinCmd = &cobra.Command{
 	Use:   "join [magic-string]",
 	Short: "Guided one-step wizard to join a network using a Magic String",
@@ -72,17 +87,45 @@ on shared computers so it does not appear in process listings.`,
 			return err
 		}
 
-		interactive := isTerminalInput() && !skipPrompts
+		return runInteractiveJoinWizard(joinOptions{
+			raw:          raw,
+			mode:         mode,
+			socksAddr:    socksAddr,
+			dnsAddr:      dnsAddr,
+			tunName:      tunName,
+			tunMTU:       tunMTU,
+			addrOverride: addrOverride,
+			hostname:     hostname,
+			stateDir:     stateDir,
+			timeout:      timeout,
+			skipPrompts:  skipPrompts,
+			insecure:     insecure,
+		})
+	},
+}
 
-		if raw == "" {
-			if !interactive {
-				return fmt.Errorf("missing Magic String — run 'stscale join' interactively, pipe via '--file -', or set STEALTHSCALE_MAGIC")
-			}
-			pterm.DefaultBox.WithTitle("Join a StealthScale Network").Println(
-				"Paste the Magic String invite you received.\n" +
-					"It contains everything needed to connect safely — no setup files required.\n" +
-					"The last 4 characters double-check that nothing was cut off.",
-			)
+func runInteractiveJoinWizard(jopts joinOptions) error {
+	interactive := isTerminalInput() && !jopts.skipPrompts
+	raw := strings.TrimSpace(jopts.raw)
+
+	var (
+		inv *xray.MagicInvite
+		err error
+	)
+
+	if raw == "" {
+		if !interactive {
+			return fmt.Errorf("missing Magic String — run 'stscale join' interactively, pipe via '--file -', or set STEALTHSCALE_MAGIC")
+		}
+		pterm.DefaultBox.WithTitle("Join a StealthScale Network").Println(
+			"Paste the Magic String invite you received from the network owner.\n" +
+				"It holds everything needed to connect safely — no ports, keys, or config files.\n\n" +
+				"Tip: Use Ctrl+Shift+V (or right-click) to paste. Characters appear as * for privacy.\n" +
+				"     The last 4 characters automatically verify nothing was cut off.",
+		)
+
+		const maxAttempts = 3
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			pterm.Println()
 			input, ierr := pterm.DefaultInteractiveTextInput.
 				WithDefaultText("Paste Magic String").
@@ -92,128 +135,135 @@ on shared computers so it does not appear in process listings.`,
 				return fmt.Errorf("reading invite: %w", ierr)
 			}
 			raw = strings.TrimSpace(input)
+			inv, err = xray.ParseJoinInput(raw)
+			if err == nil {
+				break
+			}
+			if attempt < maxAttempts {
+				renderFriendlyErrorBox(err)
+				pterm.Info.Printf("Let's try again (%d/%d).\n", attempt, maxAttempts)
+			}
 		}
-
-		inv, err := xray.ParseJoinInput(raw)
 		if err != nil {
 			return err
 		}
-		if addrOverride != "" {
-			inv.Address = addrOverride
+	} else {
+		inv, err = xray.ParseJoinInput(raw)
+		if err != nil {
+			return err
 		}
+	}
 
-		label := inv.Label
-		if label == "" {
-			label = "(unnamed network)"
-		}
-		signInDesc := "Approval link after connecting"
-		if inv.AuthKey != "" {
-			signInDesc = "Automatic (one-step invite key included)"
-		}
-		decoyName := xray.DecoyDisplayName(inv.Dest)
-		tag := xray.MagicTag(raw)
-		if tag == "" {
-			tag = "legacy"
-		}
+	if jopts.addrOverride != "" {
+		inv.Address = jopts.addrOverride
+	}
 
-		pterm.Println()
-		_ = pterm.DefaultTable.WithHasHeader(false).WithBoxed(true).WithData(pterm.TableData{
-			{"Network", label},
-			{"Disguise site", fmt.Sprintf("%s (%s)", decoyName, inv.Dest)},
-			{"Server", fmt.Sprintf("%s (port %d)", xray.MaskedAddress(inv.Address), inv.Port)},
-			{"Check tag (last 4)", tag},
-			{"Sign-in", signInDesc},
-		}).Render()
+	label := inv.Label
+	if label == "" {
+		label = "(unnamed network)"
+	}
+	signInDesc := "Approval link (the owner approves you once after connecting)"
+	if inv.AuthKey != "" {
+		signInDesc = "Automatic (one-step invite key included — no extra click)"
+	}
+	decoyName := xray.DecoyDisplayName(inv.Dest)
+	tag := xray.MagicTag(raw)
+	if tag == "" {
+		tag = "legacy"
+	}
 
-		if strings.Contains(strings.ToLower(inv.Dest), "microsoft") {
-			pterm.Warning.Println("This network uses Microsoft as its decoy site. If connecting fails, ask the owner to check the Decoy Strategy tab (Cloudflare is the safest default).")
-		}
+	pterm.Println()
+	pterm.Success.Println("Invite code verified! Here is what you're joining:")
+	_ = pterm.DefaultTable.WithHasHeader(false).WithBoxed(true).WithData(pterm.TableData{
+		{"Network", label},
+		{"Traffic disguise", fmt.Sprintf("Looks like %s (%s)", decoyName, inv.Dest)},
+		{"Server", fmt.Sprintf("%s (port %d)", xray.MaskedAddress(inv.Address), inv.Port)},
+		{"Check tag (last 4)", tag},
+		{"Sign-in", signInDesc},
+	}).Render()
 
-		mode = strings.ToLower(strings.TrimSpace(mode))
-		if mode == "" {
-			if interactive {
-				const (
-					optProxy = "Route apps via local proxy (127.0.0.1:1080 + DNS) — easiest, no admin needed"
-					optJoin  = "Just join the private network (no local proxy)"
-					optTUN   = "Route whole device with TUN tunnel (requires Administrator / root)"
-				)
-				choice, serr := pterm.DefaultInteractiveSelect.
-					WithDefaultText("How would you like to connect?").
-					WithOptions([]string{optProxy, optJoin, optTUN}).
-					Show()
-				if serr != nil {
-					return serr
-				}
-				switch choice {
-				case optJoin:
-					mode = "join"
-				case optTUN:
-					mode = "tun"
-				default:
-					mode = "proxy"
-				}
-			} else {
+	if isWildcardAddress(inv.Address) {
+		pterm.Warning.Println("This invite points to a placeholder address (0.0.0.0). Ask the network owner to re-create it with their real public IP or domain name.")
+	}
+	if strings.Contains(strings.ToLower(inv.Dest), "microsoft") {
+		pterm.Warning.Println("This network uses Microsoft as its decoy site. If connecting fails, ask the owner to check the Decoy Strategy tab (Cloudflare is the safest default).")
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(jopts.mode))
+	if mode == "" {
+		if interactive {
+			const (
+				optProxy = "Browser & apps proxy (Recommended — easiest, no admin password needed)"
+				optTUN   = "Whole computer tunnel (Routes all apps; asks for admin/root password)"
+				optJoin  = "Join only (Register this device without routing internet traffic yet)"
+			)
+			choice, serr := pterm.DefaultInteractiveSelect.
+				WithDefaultText("How would you like to connect?").
+				WithOptions([]string{optProxy, optTUN, optJoin}).
+				Show()
+			if serr != nil {
+				return serr
+			}
+			switch choice {
+			case optJoin:
+				mode = "join"
+			case optTUN:
+				mode = "tun"
+			default:
 				mode = "proxy"
 			}
+		} else {
+			mode = "proxy"
 		}
+	}
 
-		opts := upOptions{
-			magic:           raw,
-			coordinator:     inv.Coordinator,
-			authKey:         inv.AuthKey,
-			addressOverride: addrOverride,
-			hostname:        hostname,
-			stateDir:        stateDir,
-			insecure:        insecure,
-			timeout:         timeout,
-		}
-		switch mode {
-		case "proxy":
-			opts.socksAddr = socksAddr
-			opts.dnsAddr = dnsAddr
-			pterm.Info.Printf("Starting local proxy on %s (DNS on %s). Point your browser/app SOCKS5 proxy there.\n", socksAddr, dnsAddr)
-		case "tun":
-			opts.tunName = tunName
-			opts.tunMTU = tunMTU
-			pterm.Info.Printf("Opening full-device tunnel %s (requires Administrator / root privileges).\n", tunName)
-		case "join":
-			pterm.Info.Println("Joining network without starting a local proxy.")
-		default:
-			return fmt.Errorf("unknown --mode %q (choose proxy, join, or tun)", mode)
-		}
+	opts := upOptions{
+		magic:           raw,
+		coordinator:     inv.Coordinator,
+		authKey:         inv.AuthKey,
+		addressOverride: jopts.addrOverride,
+		hostname:        jopts.hostname,
+		stateDir:        jopts.stateDir,
+		insecure:        jopts.insecure,
+		timeout:         jopts.timeout,
+	}
+	pterm.Println()
+	switch mode {
+	case "proxy":
+		opts.socksAddr = jopts.socksAddr
+		opts.dnsAddr = jopts.dnsAddr
+		pterm.Info.Printf("Mode: Browser & apps proxy (%s, DNS %s). Your other apps stay untouched.\n", jopts.socksAddr, jopts.dnsAddr)
+	case "tun":
+		opts.tunName = jopts.tunName
+		opts.tunMTU = jopts.tunMTU
+		pterm.Info.Printf("Mode: Whole computer tunnel (%s). Needs Administrator / root privileges.\n", jopts.tunName)
+	case "join":
+		pterm.Info.Println("Mode: Join only (no local proxy started).")
+	default:
+		return fmt.Errorf("unknown --mode %q (choose proxy, join, or tun)", mode)
+	}
 
-		return runUpFlow(opts)
-	},
+	if err := runUpFlow(opts); err != nil {
+		return err
+	}
+	return nil
 }
 
 var inviteCmd = &cobra.Command{
-	Use:   "invite <node-id>",
+	Use:   "invite [node-id]",
 	Short: "Generate a disguised one-paste Magic String invite for a machine",
 	Long: `Creates a copy-pasteable Magic String containing everything another person
 needs to join this StealthScale network using 'stscale join'.
 
+Run without a node-id in a terminal to pick a device interactively.
 The last 4 characters deterministically encode and checksum the main body so
 the string does not look like plain ip:port:password in chat apps and catches
 accidental typos or cut-offs.`,
-	Args: cobra.ExactArgs(1),
+	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		nodeID, err := types.ParseNodeID(args[0])
-		if err != nil {
-			return fmt.Errorf("invalid node ID: %w", err)
-		}
-		if viper.GetString("database.type") == "postgres" && viper.GetString("xray.secret") == "" {
-			return fmt.Errorf("xray.secret is required when database.type is postgres (or set xray.secret_path)")
-		}
-
-		secret, publicKey, shortID, dest := types.ResolveXRayIdentity()
-		addr := viper.GetString("xray.listen_addr")
-		if overridden, _ := cmd.Flags().GetString("address"); overridden != "" {
-			addr = overridden
-		}
+		oneLine, _ := cmd.Flags().GetBool("one-line")
+		addrOverride, _ := cmd.Flags().GetString("address")
 		coordinator, _ := cmd.Flags().GetString("coordinator")
-		if coordinator == "" {
-			coordinator = viper.GetString("server_url")
-		}
 		authFlag, _ := cmd.Flags().GetString("authkey")
 		authFile, _ := cmd.Flags().GetString("authkey-file")
 		authKey, err := readSecretInput(authFlag, authFile, "STEALTHSCALE_AUTHKEY", "--authkey")
@@ -222,42 +272,98 @@ accidental typos or cut-offs.`,
 		}
 		label, _ := cmd.Flags().GetString("label")
 
-		vlessCfg := &xray.VLESSConfig{
-			ID:        xray.NodeUUID(nodeID, secret),
-			Network:   "tcp",
-			Address:   addr,
-			Port:      xray.NodePort(nodeID, secret, viper.GetInt("xray.listen_port"), viper.GetInt("xray.max_listen_port")),
-			Security:  viper.GetString("xray.security"),
-			Timeout:   viper.GetDuration("xray.timeout"),
-			Dest:      dest,
-			FP:        viper.GetString("xray.utls_fingerprint"),
-			PublicKey: publicKey,
-			ShortID:   shortID,
+		if len(args) == 0 {
+			if oneLine || !isInteractiveTTY() {
+				return fmt.Errorf("missing node ID (usage: stscale invite <node-id>)")
+			}
+			snap := probeNetworkSnapshot()
+			return runInteractiveInviteWizard(snap)
 		}
-		inv := xray.MagicInviteFromVLESS(vlessCfg, coordinator, authKey, label)
-		magic, err := xray.EncodeMagicInvite(inv)
+
+		nodeID, err := types.ParseNodeID(args[0])
 		if err != nil {
-			return fmt.Errorf("encoding Magic String: %w", err)
+			return fmt.Errorf("invalid node ID: %w", err)
 		}
-
-		if oneLine, _ := cmd.Flags().GetBool("one-line"); oneLine {
-			fmt.Println(magic)
-			return nil
-		}
-
-		if addr == "0.0.0.0" || addr == "::" || addr == "" {
-			pterm.Warning.WithWriter(os.Stderr).Printf("Server address is %q — pass --address <your-public-ip-or-domain> so remote devices can reach you.\n", addr)
-		}
-
-		pterm.DefaultBox.WithTitle("Share this Magic String").Println(magic)
-		_ = pterm.DefaultTable.WithHasHeader(false).WithData(pterm.TableData{
-			{"Disguise site", fmt.Sprintf("%s (%s)", xray.DecoyDisplayName(dest), dest)},
-			{"Check tag (last 4)", xray.MagicTag(magic)},
-			{"Join command", "stscale join"},
-		}).Render()
-		pterm.Info.Println("Treat this Magic String like a private password — anyone with the full string can connect.")
-		return nil
+		return generateAndDisplayInvite(nodeID, addrOverride, coordinator, authKey, label, oneLine)
 	},
+}
+
+func buildMagicInviteForNode(nodeID types.NodeID, addrOverride, coordinator, authKey, label string) (string, *xray.MagicInvite, string, error) {
+	if viper.GetString("database.type") == "postgres" && viper.GetString("xray.secret") == "" {
+		return "", nil, "", fmt.Errorf("xray.secret is required when database.type is postgres (or set xray.secret_path)")
+	}
+
+	secret, publicKey, shortID, dest := types.ResolveXRayIdentity()
+	addr := viper.GetString("xray.listen_addr")
+	if addrOverride != "" {
+		addr = addrOverride
+	}
+	if coordinator == "" {
+		coordinator = viper.GetString("server_url")
+	}
+
+	vlessCfg := &xray.VLESSConfig{
+		ID:        xray.NodeUUID(nodeID, secret),
+		Network:   "tcp",
+		Address:   addr,
+		Port:      xray.NodePort(nodeID, secret, viper.GetInt("xray.listen_port"), viper.GetInt("xray.max_listen_port")),
+		Security:  viper.GetString("xray.security"),
+		Timeout:   viper.GetDuration("xray.timeout"),
+		Dest:      dest,
+		FP:        viper.GetString("xray.utls_fingerprint"),
+		PublicKey: publicKey,
+		ShortID:   shortID,
+	}
+	inv := xray.MagicInviteFromVLESS(vlessCfg, coordinator, authKey, label)
+	magic, err := xray.EncodeMagicInvite(inv)
+	if err != nil {
+		return "", nil, "", fmt.Errorf("encoding Magic String: %w", err)
+	}
+	return magic, inv, dest, nil
+}
+
+func generateAndDisplayInvite(nodeID types.NodeID, addrOverride, coordinator, authKey, label string, oneLine bool) error {
+	magic, inv, dest, err := buildMagicInviteForNode(nodeID, addrOverride, coordinator, authKey, label)
+	if err != nil {
+		return err
+	}
+
+	if oneLine {
+		fmt.Println(magic)
+		return nil
+	}
+
+	if isWildcardAddress(inv.Address) {
+		pterm.Warning.WithWriter(os.Stderr).Printf("Server address is %q — pass --address <your-public-ip-or-domain> so remote devices can reach you.\n", inv.Address)
+	}
+
+	pterm.DefaultBox.
+		WithTitle("Share this Magic String").
+		WithBoxStyle(pterm.NewStyle(pterm.FgLightCyan)).
+		Println(magic)
+
+	if isInteractiveTTY() && tryCopyToClipboard(magic) {
+		pterm.Success.Println("Copied to your clipboard automatically!")
+	}
+
+	displayLabel := inv.Label
+	if displayLabel == "" {
+		displayLabel = "(unnamed network)"
+	}
+	_ = pterm.DefaultTable.WithHasHeader(false).WithBoxed(true).WithData(pterm.TableData{
+		{"Network", displayLabel},
+		{"Traffic disguise", fmt.Sprintf("%s (%s)", xray.DecoyDisplayName(dest), dest)},
+		{"Server", fmt.Sprintf("%s (port %d)", xray.MaskedAddress(inv.Address), inv.Port)},
+		{"Check tag (last 4)", xray.MagicTag(magic)},
+	}).Render()
+
+	pterm.Println()
+	pterm.DefaultBox.WithTitle("How your friend connects (3 steps)").Println(
+		"1. Send this Magic String privately (treat it like a password — anyone with it can join).\n" +
+			"2. On their computer, they run 'stscale' (or 'stscale join') and pick 'Join a network'.\n" +
+			"3. They paste the string and pick 'Browser & apps proxy' (no admin password needed).",
+	)
+	return nil
 }
 
 func isTerminalInput() bool {

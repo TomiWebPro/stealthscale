@@ -74,6 +74,44 @@ You need:
 
 ## Quick start
 
+### One-line install (Linux, macOS & Windows)
+
+**Linux / macOS (POSIX `sh`):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TomiWebPro/stealthscale/main/scripts/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/TomiWebPro/stealthscale/main/scripts/install.ps1 | iex
+```
+
+Both installers install `stealthscale` (plus the short `stscale` alias), download the matching [GitHub Release](https://github.com/TomiWebPro/stealthscale/releases) binary (verifying SHA-256 via `checksums.txt`, or building from source with Go if no binary matches your platform), add it to your `PATH`, show your current system state, and offer to open the interactive dashboard.
+
+After installing, just run:
+
+```sh
+stealthscale
+```
+
+| Command | What it does |
+| --- | --- |
+| `stealthscale` (or `stealthscale tui`) | Opens the friendly interactive dashboard (status, devices, join, invite, health, quick guide) |
+| `stealthscale peers` (or `status`) | Shows whether your server is online, who is connected, and how to reach peers |
+| `stealthscale join` | Guided wizard to join a network by pasting a Magic String |
+| `stealthscale invite` | Interactive picker to create & copy a Magic String invite for a friend |
+
+Useful installer flags (Linux/macOS via `sh -s -- <flag>`, Windows via env vars like `$env:STEALTHSCALE_MODE = "join"`):
+- `--join` — jump straight into the Magic String join wizard after install
+- `--server` — create a starter config and print server quick-start steps
+- `--no-launch` — install and show system state without opening the interactive menu
+- `--binary <path>` — install from a prebuilt binary you downloaded yourself
+- `--version <tag>` — install a specific GitHub release tag (e.g. `v0.0.2-alpha`)
+
+Prebuilt Linux binaries (`linux_amd64`, `linux_arm64`) and `checksums.txt` are published on the [Releases page](https://github.com/TomiWebPro/stealthscale/releases).
+
 ### 1. Build
 
 ```shell
